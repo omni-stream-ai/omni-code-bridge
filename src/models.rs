@@ -253,6 +253,12 @@ pub fn is_internal_acceptance_session_id(session_id: &str) -> bool {
     session_id.starts_with(INTERNAL_ACCEPTANCE_SESSION_PREFIX)
 }
 
+pub(crate) fn is_workspace_requirement_session_id(session_id: &str) -> bool {
+    session_id
+        .strip_prefix("workspace-")
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionDetail {
     pub session: SessionSummary,
@@ -292,8 +298,27 @@ pub struct GitStatusDetail {
     pub behind: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantPhase {
+    Commentary,
+    FinalAnswer,
+}
+
+impl AssistantPhase {
+    pub fn from_codex(value: &serde_json::Value) -> Option<Self> {
+        match value.get("phase").and_then(serde_json::Value::as_str) {
+            Some("commentary") => Some(Self::Commentary),
+            Some("final_answer") => Some(Self::FinalAnswer),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_phase: Option<AssistantPhase>,
     pub id: String,
     pub session_id: String,
     pub role: MessageRole,
@@ -583,7 +608,7 @@ pub enum ApprovalKind {
     Permissions,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalChoice {
     Accept,
@@ -637,6 +662,26 @@ pub struct PiExtensionUiRequest {
     pub extension_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+}
+
+impl PiExtensionUiRequest {
+    pub(crate) fn is_agent_question(&self) -> bool {
+        matches!(
+            self.payload["type"].as_str(),
+            Some("agent_question" | "codex_request_user_input")
+        )
+    }
+
+    pub fn needs_user_input(&self) -> bool {
+        matches!(
+            self.method.as_str(),
+            "select" | "confirm" | "input" | "editor" | "custom" | "mcp_elicitation"
+        ) && self
+            .payload
+            .get("isBlocking")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -722,7 +767,10 @@ pub struct UploadedFileResponse {
     pub size_bytes: u64,
     pub url: String,
     pub absolute_url: String,
-    pub local_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_claim: Option<String>,
 }
 
 /// Unified JSON error response: `{"error": "message"}`
@@ -776,16 +824,24 @@ pub struct ReplySummary {
 pub enum ClientAuthStatus {
     Pending,
     Approved,
+    Rejected,
+    Expired,
+    Withdrawn,
+    Disabled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientAuthRequestInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_kind: Option<String>,
     pub client_id: String,
     pub device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientAuthRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_kind: Option<String>,
     pub request_id: String,
     pub client_id: String,
     pub device_name: Option<String>,
@@ -794,6 +850,26 @@ pub struct ClientAuthRecord {
     pub token: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl ClientAuthRecord {
+    pub fn request_deadline(&self) -> DateTime<Utc> {
+        self.created_at + chrono::Duration::minutes(15)
+    }
+
+    pub fn with_deadline(self) -> ClientAuthView {
+        ClientAuthView {
+            expires_at: self.request_deadline(),
+            record: self,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ClientAuthView {
+    #[serde(flatten)]
+    record: ClientAuthRecord,
+    expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -805,6 +881,11 @@ pub struct PushDeviceRegistration {
     pub app_version: Option<String>,
     pub fcm_token: Option<String>,
     pub mi_push_reg_id: Option<String>,
+    #[serde(default)]
+    pub disabled_notifications: Vec<String>,
+    #[serde(default)]
+    pub notification_sound_mode: Option<String>,
+    pub bridge_target: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -816,6 +897,11 @@ pub struct RegisterPushDeviceInput {
     pub app_version: Option<String>,
     pub fcm_token: Option<String>,
     pub mi_push_reg_id: Option<String>,
+    #[serde(default)]
+    pub disabled_notifications: Vec<String>,
+    #[serde(default)]
+    pub notification_sound_mode: Option<String>,
+    pub bridge_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -950,4 +1036,7 @@ pub struct AgentCommandsQuery {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentKind>,
+    pub runtime_plugin_id: Option<String>,
 }

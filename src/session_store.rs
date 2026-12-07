@@ -130,6 +130,24 @@ struct CachedSessionHeader {
     cwd: String,
     provider: Option<String>,
     created_at: Option<DateTime<Utc>>,
+    coordinated_writer: bool,
+    is_subagent: bool,
+    subagent_origin: Option<SubagentOrigin>,
+    inherits_history_by_reference: bool,
+}
+
+#[derive(Clone)]
+struct SubagentOrigin {
+    parent_id: String,
+    parent_path: Option<String>,
+    name: Option<String>,
+    role: Option<String>,
+}
+
+pub(crate) fn is_codex_subagent(source: &Value, thread_source: &Value) -> bool {
+    thread_source.as_str() == Some("subagent")
+        || source.get("subagent").is_some()
+        || source.get("subAgent").is_some()
 }
 
 // Catalog and profile lookups share parsed headers. Large instruction fields in
@@ -149,6 +167,35 @@ fn cached_session_header(path: &Path) -> Option<CachedSessionHeader> {
         .ok()?;
     let value: Value = serde_json::from_str(line.trim_end()).ok()?;
     let payload = value.get("payload")?;
+    // Use missing writer files as evidence only for rollouts from a release
+    // known to use the coordinated local writer-lock protocol.
+    let coordinated_writer = payload["cli_version"].as_str().is_some_and(|version| {
+        let mut parts = version.split('.');
+        let major = parts.next().and_then(|part| part.parse::<u32>().ok());
+        let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
+        major.zip(minor).is_some_and(|release| release >= (0, 172))
+    });
+    let subagent_origin = payload
+        .pointer("/source/subagent/thread_spawn")
+        .and_then(|spawn| {
+            let field = |key: &str| {
+                spawn
+                    .get(key)?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            };
+            Some(SubagentOrigin {
+                parent_id: field("parent_thread_id")?.to_owned(),
+                parent_path: field("agent_path")
+                    .and_then(|path| path.rsplit_once('/'))
+                    .map(|(parent, _)| parent.to_owned()),
+                name: field("agent_nickname")
+                    .or_else(|| field("agent_path"))
+                    .map(str::to_owned),
+                role: field("agent_role").map(str::to_owned),
+            })
+        });
     let header = CachedSessionHeader {
         fingerprint,
         id: payload.get("id")?.as_str()?.to_string(),
@@ -161,6 +208,10 @@ fn cached_session_header(path: &Path) -> Option<CachedSessionHeader> {
             .get("timestamp")
             .and_then(Value::as_str)
             .and_then(parse_timestamp),
+        coordinated_writer,
+        is_subagent: is_codex_subagent(&payload["source"], &payload["thread_source"]),
+        subagent_origin,
+        inherits_history_by_reference: payload["history_base"].is_object(),
     };
     headers
         .lock()
@@ -169,18 +220,193 @@ fn cached_session_header(path: &Path) -> Option<CachedSessionHeader> {
     Some(header)
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct CodexSubagent {
+    id: String,
+    name: Option<String>,
+    role: Option<String>,
+    #[serde(flatten)]
+    activity: SubagentActivity,
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+struct SubagentActivity {
+    status: SubagentStatus,
+    result: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SubagentStatus {
+    #[default]
+    Unknown,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+pub(crate) fn codex_subagents(root: &Path, parent_ids: &[String]) -> Vec<CodexSubagent> {
+    let Ok((paths, _)) = collect_jsonl_files(root) else {
+        return Vec::new();
+    };
+    let mut children = paths
+        .into_iter()
+        .filter_map(|path| {
+            let header = cached_session_header(&path)?;
+            let origin = header.subagent_origin.as_ref()?;
+            parent_ids
+                .contains(&origin.parent_id)
+                .then_some((path, header))
+        })
+        .collect::<Vec<_>>();
+    children.sort_unstable_by(|(_, left), (_, right)| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let mut seen = std::collections::HashSet::new();
+    children
+        .into_iter()
+        .filter_map(|(path, header)| {
+            if !seen.insert(header.id.clone()) {
+                return None;
+            }
+            let activity = cached_subagent_activity(&path, &header);
+            let origin = header.subagent_origin?;
+            Some(CodexSubagent {
+                id: header.id,
+                name: origin.name,
+                role: origin.role,
+                activity,
+            })
+        })
+        .collect()
+}
+
+fn cached_subagent_activity(path: &Path, header: &CachedSessionHeader) -> SubagentActivity {
+    type ActivityCache = HashMap<PathBuf, (u64, SubagentActivity)>;
+    static ACTIVITIES: OnceLock<Mutex<ActivityCache>> = OnceLock::new();
+    let cache = ACTIVITIES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock()
+        && let Some((fingerprint, activity)) = cache.get(path)
+        && *fingerprint == header.fingerprint
+    {
+        return activity.clone();
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return SubagentActivity::default();
+    };
+    let mut latest = SubagentActivity::default();
+    let mut current_turn = None;
+    // Older child rollouts can start with copied parent turns. Start tracking
+    // with the first attributed child turn, or an item with the child's id.
+    let mut own_history = header.inherits_history_by_reference;
+    let parent_path = header
+        .subagent_origin
+        .as_ref()
+        .and_then(|origin| origin.parent_path.as_deref());
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if !(line.contains(r#""task_started""#)
+            || line.contains(r#""task_complete""#)
+            || line.contains(r#""turn_aborted""#)
+            || line.contains(r#""item_completed""#))
+        {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value["type"] != "event_msg" {
+            continue;
+        }
+        let payload = &value["payload"];
+        let Some(turn_id) = payload["turn_id"].as_str() else {
+            continue;
+        };
+        match payload["type"].as_str() {
+            Some("task_started")
+                if own_history
+                    || parent_path.is_some_and(|path| {
+                        payload
+                            .pointer("/turn_attribution/initiating_agent_path")
+                            .and_then(Value::as_str)
+                            == Some(path)
+                    }) =>
+            {
+                own_history = true;
+                current_turn = Some(turn_id.to_owned());
+                latest = SubagentActivity {
+                    status: SubagentStatus::Running,
+                    result: None,
+                };
+            }
+            Some("item_completed")
+                if !own_history && payload["thread_id"] == header.id.as_str() =>
+            {
+                own_history = true;
+                current_turn = Some(turn_id.to_owned());
+                latest.status = SubagentStatus::Running;
+            }
+            Some("task_complete" | "turn_aborted") if current_turn.as_deref() == Some(turn_id) => {
+                current_turn = None;
+                let error = &payload["error"];
+                let (status, result) = if payload["type"] == "turn_aborted" {
+                    (SubagentStatus::Cancelled, None)
+                } else if !error.is_null() {
+                    (
+                        SubagentStatus::Failed,
+                        error.as_str().or_else(|| error["message"].as_str()),
+                    )
+                } else {
+                    (
+                        SubagentStatus::Completed,
+                        payload["last_agent_message"].as_str(),
+                    )
+                };
+                latest = SubagentActivity {
+                    status,
+                    result: result
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(|text| match text.char_indices().nth(4096) {
+                            Some((end, _)) => format!("{}…", &text[..end]),
+                            None => text.to_owned(),
+                        }),
+                };
+            }
+            _ => {}
+        }
+    }
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (header.fingerprint, latest.clone()));
+    }
+    latest
+}
+
 pub struct SessionArchiveSummary {
     pub fingerprint: u64,
     pub projects: HashMap<String, ProjectSummary>,
     pub sessions: HashMap<String, SessionSummary>,
+    pub native_titles: HashMap<String, String>,
     pub session_files: HashMap<String, PathBuf>,
+}
+
+#[derive(Hash)]
+struct DatabaseSessionTitle {
+    name: Option<String>,
+    first_user_message: Option<String>,
 }
 
 #[derive(Clone)]
 struct CachedDatabaseTitles {
     fingerprint: u64,
     revision: u64,
-    titles: Arc<HashMap<String, String>>,
+    titles: Arc<HashMap<String, DatabaseSessionTitle>>,
 }
 
 fn load_session_database_titles(root: &Path) -> Option<CachedDatabaseTitles> {
@@ -232,7 +458,9 @@ fn load_session_database_titles(root: &Path) -> Option<CachedDatabaseTitles> {
     Some(loaded)
 }
 
-fn read_session_database_titles(path: &Path) -> rusqlite::Result<HashMap<String, String>> {
+fn read_session_database_titles(
+    path: &Path,
+) -> rusqlite::Result<HashMap<String, DatabaseSessionTitle>> {
     let connection =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(std::time::Duration::from_millis(20))?;
@@ -241,27 +469,50 @@ fn read_session_database_titles(path: &Path) -> rusqlite::Result<HashMap<String,
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // Older state databases do not have name or first_user_message.
-    let candidates: Vec<_> = ["name", "title", "first_user_message"]
-        .into_iter()
-        .filter(|column| columns.iter().any(|existing| existing == column))
-        .map(|column| format!("NULLIF(TRIM({column}), '')"))
-        .chain(std::iter::once("NULL".to_string()))
-        .collect();
+    let expression = |column: &str| {
+        if columns.iter().any(|existing| existing == column) {
+            format!("NULLIF(TRIM({column}), '')")
+        } else {
+            "NULL".to_string()
+        }
+    };
     let mut statement = connection.prepare(&format!(
-        "SELECT id, COALESCE({}) FROM threads",
-        candidates.join(", ")
+        "SELECT id, {}, {}, {} FROM threads",
+        expression("name"),
+        expression("title"),
+        expression("first_user_message"),
     ))?;
     let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
     })?;
     let mut titles = HashMap::new();
     for row in rows {
-        let (id, title) = row?;
-        if let Some(title) = title {
-            let title = normalize_title_candidate(&title);
-            if !title.is_empty() {
-                titles.insert(id, title);
-            }
+        let (id, name, title, first_user_message) = row?;
+        let first_user_message = first_user_message
+            .as_deref()
+            .map(normalize_title_candidate)
+            .filter(|text| !text.is_empty());
+        // Codex can initialize the title column from the first user message.
+        let name = name.or_else(|| {
+            title.filter(|title| {
+                first_user_message
+                    .as_ref()
+                    .is_none_or(|message| normalize_title_candidate(title) != *message)
+            })
+        });
+        if name.is_some() || first_user_message.is_some() {
+            titles.insert(
+                id,
+                DatabaseSessionTitle {
+                    name,
+                    first_user_message,
+                },
+            );
         }
     }
     Ok(titles)
@@ -391,6 +642,7 @@ fn load_session_catalog_summary_for_root(root: &Path) -> SessionArchiveSummary {
                 fingerprint: 0,
                 projects: HashMap::new(),
                 sessions: HashMap::new(),
+                native_titles: HashMap::new(),
                 session_files: HashMap::new(),
             };
         }
@@ -402,6 +654,7 @@ fn load_session_catalog_summary_for_root(root: &Path) -> SessionArchiveSummary {
         fingerprint,
         projects: HashMap::new(),
         sessions: HashMap::new(),
+        native_titles: HashMap::new(),
         session_files: HashMap::new(),
     };
     for path in paths {
@@ -409,6 +662,11 @@ fn load_session_catalog_summary_for_root(root: &Path) -> SessionArchiveSummary {
             continue;
         };
         let id = header.id.as_str();
+        // Keep rollout paths available for history lookup and fork ancestry.
+        archive.session_files.insert(id.to_string(), path.clone());
+        if header.is_subagent {
+            continue;
+        }
         let cwd = header.cwd.as_str();
         let index_entry = index.get(id);
         let indexed_at = index_entry
@@ -424,12 +682,24 @@ fn load_session_catalog_summary_for_root(root: &Path) -> SessionArchiveSummary {
             .chain(modified_at)
             .max()
             .unwrap_or_else(Utc::now);
-        let title = index_entry
-            .and_then(|entry| entry.0.clone())
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| database_titles.as_ref()?.titles.get(id).cloned())
+        let database_title = database_titles
+            .as_ref()
+            .and_then(|titles| titles.titles.get(id));
+        let native_title = index_entry
+            .and_then(|entry| entry.0.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| database_title?.name.as_deref());
+        let title = native_title
+            .map(str::to_owned)
+            .or_else(|| database_title?.first_user_message.clone())
             .or_else(|| cached_transcript_title(&path))
             .unwrap_or_else(|| "Codex session".to_string());
+        if let Some(native_title) = native_title {
+            archive
+                .native_titles
+                .insert(id.to_string(), native_title.to_string());
+        }
         let provider = header.provider.as_deref();
         let profile = provider
             .and_then(|value| provider_profiles.get(value))
@@ -438,7 +708,7 @@ fn load_session_catalog_summary_for_root(root: &Path) -> SessionArchiveSummary {
         let session = SessionSummary {
             id: id.to_string(),
             project_id: project_id.clone(),
-            title: truncate_preview(&title, 32),
+            title: native_title.map_or_else(|| truncate_preview(&title, 32), str::to_owned),
             agent: AgentKind::Codex,
             brief_reply_mode: false,
             approval_mode: Default::default(),
@@ -454,7 +724,6 @@ fn load_session_catalog_summary_for_root(root: &Path) -> SessionArchiveSummary {
             profile_id: profile.as_ref().map(|value| value.0.clone()),
             profile_name: profile.map(|value| value.1),
         };
-        archive.session_files.insert(id.to_string(), path);
         archive
             .projects
             .entry(project_id.clone())
@@ -527,7 +796,312 @@ pub struct SessionMessages {
     pub messages: Vec<ChatMessage>,
 }
 
+pub(crate) struct CodexTerminalOutcome {
+    pub status: crate::session_domain::TurnStatus,
+    pub final_text: Option<String>,
+    pub error: Option<String>,
+}
+
+pub(crate) struct CodexIdleWriterGuard {
+    _writer: Option<fs::File>,
+    _coordination: fs::File,
+}
+
+pub(crate) fn codex_idle_writer_guard(
+    home: &Path,
+    rollout: &Path,
+    thread_id: &str,
+) -> Option<CodexIdleWriterGuard> {
+    let id = uuid::Uuid::parse_str(thread_id).ok()?;
+    if !rollout.starts_with(home.join("sessions")) {
+        return None;
+    }
+    let header = cached_session_header(rollout)?;
+    if header.id != thread_id || !header.coordinated_writer {
+        return None;
+    }
+    let directory = home.join("thread-writer-locks");
+    let coordination = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.join(".coordination.lock"))
+        .ok()?;
+    // Codex coordinates opening and deleting the per-thread lock with this
+    // file. Keep the guard through the caller's state update.
+    coordination.try_lock().ok()?;
+    let writer = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.join(format!("{id}.lock")))
+    {
+        Ok(file) => {
+            file.try_lock().ok()?;
+            Some(file)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    Some(CodexIdleWriterGuard {
+        _writer: writer,
+        _coordination: coordination,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn codex_terminal_outcome(
+    path: &Path,
+    thread_id: &str,
+    turn_id: &str,
+) -> Option<CodexTerminalOutcome> {
+    read_codex_handoff(path, thread_id, Some(turn_id), None)?.outcome
+}
+
+pub(crate) fn codex_writer_busy(home: &Path, thread_id: &str) -> bool {
+    codex_writer_state(home, thread_id) == Some(true)
+}
+
+pub(crate) fn codex_writer_state(home: &Path, thread_id: &str) -> Option<bool> {
+    let id = uuid::Uuid::parse_str(thread_id).ok()?;
+    let path = home.join("thread-writer-locks").join(format!("{id}.lock"));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    // Only the operating-system lock proves a writer still owns the thread.
+    match file.try_lock() {
+        Ok(()) => Some(false),
+        Err(std::fs::TryLockError::WouldBlock) => Some(true),
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn reconcile_codex_handoff(
+    home: &Path,
+    path: &Path,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    client_message_id: Option<&str>,
+) -> Option<(String, CodexTerminalOutcome, Option<CodexIdleWriterGuard>)> {
+    let fingerprint = file_fingerprint(path)?;
+    let handoff = read_codex_handoff(path, thread_id, turn_id, client_message_id)?;
+    if let Some(outcome) = handoff.outcome {
+        return Some((handoff.turn_id, outcome, None));
+    }
+    if !handoff.started {
+        return None;
+    }
+    let guard = codex_idle_writer_guard(home, path, thread_id)?;
+    // A writer could have saved the actual outcome while we read the rollout.
+    // Read it again on the next check if the file changed before we took the lock.
+    if file_fingerprint(path) != Some(fingerprint) {
+        return None;
+    }
+    let outcome = CodexTerminalOutcome {
+        status: crate::session_domain::TurnStatus::Failed,
+        final_text: None,
+        error: Some("The Codex turn ended before its result was saved. Earlier changes may still be present.".into()),
+    };
+    Some((handoff.turn_id, outcome, Some(guard)))
+}
+
+struct CodexHandoff {
+    turn_id: String,
+    started: bool,
+    outcome: Option<CodexTerminalOutcome>,
+}
+
+fn read_codex_handoff(
+    path: &Path,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    client_message_id: Option<&str>,
+) -> Option<CodexHandoff> {
+    use crate::session_domain::TurnStatus;
+
+    if turn_id.is_none() && client_message_id.is_none() {
+        return None;
+    }
+    let mut confirmed_thread = false;
+    let mut outcomes = HashMap::new();
+    let mut started = std::collections::HashSet::new();
+    let mut matching_turn = None;
+    for line in BufReader::new(fs::File::open(path).ok()?).lines() {
+        let line = line.ok()?;
+        let Ok(row) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(payload) = row.get("payload") else {
+            continue;
+        };
+        match row.get("type").and_then(Value::as_str) {
+            Some("session_meta") => {
+                confirmed_thread = payload.get("id").and_then(Value::as_str) == Some(thread_id);
+                if !confirmed_thread {
+                    return None;
+                }
+            }
+            Some("event_msg") if confirmed_thread => {
+                let Some(observed_id) = payload.get("turn_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if turn_id.is_some_and(|expected| expected != observed_id)
+                    || payload
+                        .get("thread_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id != thread_id)
+                {
+                    continue;
+                }
+                let kind = payload.get("type").and_then(Value::as_str);
+                if kind == Some("task_started") {
+                    started.insert(observed_id.to_owned());
+                }
+                if turn_id.is_none()
+                    && kind == Some("item_completed")
+                    && matches!(
+                        payload.pointer("/item/type").and_then(Value::as_str),
+                        Some("UserMessage" | "userMessage")
+                    )
+                    && payload
+                        .pointer("/item/client_id")
+                        .or_else(|| payload.pointer("/item/clientId"))
+                        .and_then(Value::as_str)
+                        == client_message_id
+                {
+                    if matching_turn
+                        .as_deref()
+                        .is_some_and(|matched| matched != observed_id)
+                    {
+                        return None;
+                    }
+                    matching_turn = Some(observed_id.to_owned());
+                }
+                let outcome =
+                    match kind {
+                        Some("task_complete") => {
+                            let error = payload.get("error").filter(|error| !error.is_null()).map(
+                                |error| {
+                                    error
+                                        .as_str()
+                                        .or_else(|| error.get("message").and_then(Value::as_str))
+                                        .unwrap_or("The execution tool recorded a failure")
+                                        .to_owned()
+                                },
+                            );
+                            Some(CodexTerminalOutcome {
+                                status: if error.is_some() {
+                                    TurnStatus::Failed
+                                } else {
+                                    TurnStatus::Completed
+                                },
+                                final_text: payload
+                                    .get("last_agent_message")
+                                    .and_then(Value::as_str)
+                                    .filter(|text| !text.trim().is_empty())
+                                    .map(str::to_owned),
+                                error,
+                            })
+                        }
+                        Some("turn_aborted") => Some(CodexTerminalOutcome {
+                            status: TurnStatus::Cancelled,
+                            final_text: None,
+                            error: None,
+                        }),
+                        _ => None,
+                    };
+                if let Some(outcome) = outcome {
+                    outcomes.insert(observed_id.to_owned(), outcome);
+                }
+            }
+            _ => {}
+        }
+    }
+    let turn_id = turn_id.map(str::to_owned).or(matching_turn)?;
+    Some(CodexHandoff {
+        started: confirmed_thread && started.contains(&turn_id),
+        outcome: outcomes.remove(&turn_id),
+        turn_id,
+    })
+}
+
+pub(crate) fn codex_terminal_busy(path: &Path, thread_id: &str) -> Option<bool> {
+    type CacheKey = (PathBuf, String);
+    type CacheValue = (u64, Option<bool>);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, CacheValue>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (path.to_path_buf(), thread_id.to_owned());
+    let fingerprint = file_fingerprint(path)?;
+    if let Ok(cache) = cache.lock()
+        && let Some((known, busy)) = cache.get(&key)
+        && *known == fingerprint
+    {
+        return *busy;
+    }
+    let busy = read_open_codex_turns(path, thread_id).map(|open| !open.is_empty());
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(key, (fingerprint, busy));
+    }
+    busy
+}
+
+pub(crate) fn codex_fork_boundary(thread_id: &str) -> Option<String> {
+    let archive = load_session_catalog_summary();
+    let path = archive.session_files.get(thread_id)?;
+    read_open_codex_turns(path, thread_id)?
+        .into_iter()
+        .rev()
+        .find(|turn| turn != "legacy")
+}
+
+fn read_open_codex_turns(path: &Path, thread_id: &str) -> Option<Vec<String>> {
+    let mut open = Vec::new();
+    let mut has_lifecycle = false;
+    let mut confirmed_thread = false;
+    for line in BufReader::new(fs::File::open(path).ok()?).lines() {
+        let line = line.ok()?;
+        let Ok(row) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(payload) = row.get("payload") else {
+            continue;
+        };
+        match row.get("type").and_then(Value::as_str) {
+            Some("session_meta") => {
+                confirmed_thread = payload.get("id").and_then(Value::as_str) == Some(thread_id);
+                if !confirmed_thread {
+                    return None;
+                }
+            }
+            Some("event_msg") if confirmed_thread => {
+                let id = payload
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("legacy");
+                match payload.get("type").and_then(Value::as_str) {
+                    Some("task_started") => {
+                        has_lifecycle = true;
+                        open.retain(|turn| turn != id);
+                        open.push(id.to_owned());
+                    }
+                    Some("task_complete" | "turn_aborted") => {
+                        has_lifecycle = true;
+                        open.retain(|turn| turn != id);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    has_lifecycle.then_some(open)
+}
+
 struct PendingAssistantMessage {
+    phase: Option<crate::models::AssistantPhase>,
     created_at: DateTime<Utc>,
     blocks: Vec<String>,
 }
@@ -547,6 +1121,7 @@ pub fn load_session_archive_summary() -> SessionArchiveSummary {
                 fingerprint: 0,
                 projects: HashMap::new(),
                 sessions: HashMap::new(),
+                native_titles: HashMap::new(),
                 session_files: HashMap::new(),
             };
         }
@@ -556,6 +1131,7 @@ pub fn load_session_archive_summary() -> SessionArchiveSummary {
         fingerprint,
         projects: HashMap::new(),
         sessions: HashMap::new(),
+        native_titles: HashMap::new(),
         session_files: HashMap::new(),
     };
 
@@ -585,9 +1161,81 @@ pub fn load_session_archive_summary() -> SessionArchiveSummary {
     archive
 }
 
+fn codex_rollout_header(content: &str) -> Option<Value> {
+    serde_json::from_str(content.lines().next()?).ok()
+}
+
+/// Recent Codex forks store only their own suffix and a bounded reference to
+/// their source rollout. Resolve that prefix without reading newer source turns.
+fn codex_rollout_content(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    let header = codex_rollout_header(&content);
+    if header
+        .as_ref()
+        .and_then(|header| header.pointer("/payload/history_base"))
+        .is_none()
+    {
+        return Some(content);
+    }
+
+    fn inherit(
+        file: &str,
+        paths: &HashMap<String, PathBuf>,
+        seen: &mut std::collections::HashSet<String>,
+        combined: &mut String,
+    ) -> Option<()> {
+        let header = codex_rollout_header(file)?;
+        let id = header.pointer("/payload/id")?.as_str()?.to_owned();
+        if !seen.insert(id) {
+            return None;
+        }
+        if let Some(base) = header.pointer("/payload/history_base")
+            && let Some(source) = base.get("thread_id").and_then(Value::as_str)
+            && let Some(offset) = base.get("end_byte_offset").and_then(Value::as_u64)
+            && let Some(parent) = paths.get(source)
+        {
+            let mut prefix = Vec::new();
+            if fs::File::open(parent)
+                .ok()?
+                .take(offset)
+                .read_to_end(&mut prefix)
+                .is_ok()
+                && prefix.len() as u64 == offset
+                && prefix.ends_with(b"\n")
+                && let Ok(prefix) = std::str::from_utf8(&prefix)
+                && codex_rollout_header(prefix)?
+                    .pointer("/payload/id")
+                    .and_then(Value::as_str)
+                    == Some(source)
+            {
+                inherit(prefix, paths, seen, combined)?;
+            }
+        }
+        let (_, entries) = file.split_once('\n')?;
+        combined.push_str(entries);
+        Some(())
+    }
+
+    let header_line = content.lines().next()?;
+    let mut combined = format!("{header_line}\n");
+    let archive = load_session_catalog_summary();
+    if inherit(
+        &content,
+        &archive.session_files,
+        &mut Default::default(),
+        &mut combined,
+    )
+    .is_some()
+    {
+        Some(combined)
+    } else {
+        Some(content)
+    }
+}
+
 pub fn load_session_messages(path: &Path) -> Option<SessionMessages> {
     let fingerprint = file_fingerprint(path)?;
-    let content = fs::read_to_string(path).ok()?;
+    let content = codex_rollout_content(path)?;
     let mut session_id = None;
     let mut messages = Vec::new();
     let mut pending_assistant: Option<PendingAssistantMessage> = None;
@@ -673,6 +1321,7 @@ pub fn load_session_messages(path: &Path) -> Option<SessionMessages> {
                         &mut pending_assistant,
                     );
                     messages.push(ChatMessage {
+                        assistant_phase: None,
                         id: format!(
                             "{}-user-{}",
                             session_id.as_deref().unwrap_or("unknown"),
@@ -717,6 +1366,7 @@ pub fn load_session_messages(path: &Path) -> Option<SessionMessages> {
                 pending_assistant = None;
                 if let Some(text) = extract_agent_message_text(payload) {
                     messages.push(ChatMessage {
+                        assistant_phase: crate::models::AssistantPhase::from_codex(payload),
                         id: format!(
                             "{}-assistant-{}",
                             session_id.as_deref().unwrap_or("unknown"),
@@ -769,6 +1419,7 @@ pub fn load_session_messages(path: &Path) -> Option<SessionMessages> {
                     );
                     let pending =
                         pending_assistant.get_or_insert_with(|| PendingAssistantMessage {
+                            phase: crate::models::AssistantPhase::from_codex(payload),
                             created_at: timestamp,
                             blocks: Vec::new(),
                         });
@@ -785,6 +1436,7 @@ pub fn load_session_messages(path: &Path) -> Option<SessionMessages> {
                 );
                 if let Some(content) = render_codex_function_call(payload) {
                     messages.push(ChatMessage {
+                        assistant_phase: None,
                         id: format!(
                             "{}-system-{}",
                             session_id.as_deref().unwrap_or("unknown"),
@@ -807,6 +1459,7 @@ pub fn load_session_messages(path: &Path) -> Option<SessionMessages> {
                 );
                 if let Some(content) = render_codex_function_call_output(payload) {
                     messages.push(ChatMessage {
+                        assistant_phase: None,
                         id: format!(
                             "{}-system-{}",
                             session_id.as_deref().unwrap_or("unknown"),
@@ -868,13 +1521,22 @@ fn record_user_message(
         } else {
             (previous.event.as_ref().unwrap(), &incoming.images)
         };
+        if let Some(client_id) = user_message_client_id(event) {
+            messages[previous.index].id = client_id.to_string();
+        }
         messages[previous.index].content =
             render_user_message_markdown(&incoming.text, event, images);
         return;
     }
     incoming.index = messages.len();
     messages.push(ChatMessage {
-        id: format!("{session_id}-user-{}", messages.len()),
+        assistant_phase: None,
+        id: incoming
+            .event
+            .as_ref()
+            .and_then(user_message_client_id)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{session_id}-user-{}", messages.len())),
         session_id: session_id.to_string(),
         role: MessageRole::User,
         content: render_user_message_markdown(
@@ -885,6 +1547,10 @@ fn record_user_message(
         created_at: timestamp,
     });
     *mirror = Some(incoming);
+}
+
+fn user_message_client_id(event: &Value) -> Option<&str> {
+    event.get("client_id")?.as_str().filter(|id| !id.is_empty())
 }
 
 fn extract_response_item_user_text(payload: &Value) -> Option<String> {
@@ -1092,6 +1758,7 @@ fn flush_pending_assistant(
         return;
     }
     messages.push(ChatMessage {
+        assistant_phase: pending.phase,
         id: format!("{}-assistant-{}", session_id, messages.len()),
         session_id: session_id.to_string(),
         role: MessageRole::Assistant,
@@ -1155,6 +1822,8 @@ fn completed_message_event(payload: &Value) -> Option<Value> {
         .collect::<Vec<_>>();
     Some(serde_json::json!({
         "type": event_type,
+        "client_id": item.get("client_id"),
+        "phase": item.get("phase"),
         "message": text,
         "local_images": local_images,
         "images": images,
@@ -1486,7 +2155,7 @@ fn render_codex_function_call_output(payload: &Value) -> Option<String> {
     Some(content)
 }
 
-fn sessions_root() -> PathBuf {
+pub(crate) fn sessions_root() -> PathBuf {
     std::env::var("OMNI_CODE_CODEX_SESSIONS_DIR")
         .map(PathBuf::from)
         .or_else(|_| std::env::var("CODEX_HOME").map(|home| PathBuf::from(home).join("sessions")))
@@ -1557,6 +2226,56 @@ mod tests {
     }
 
     #[test]
+    fn codex_subagents_stay_out_of_the_catalog_and_show_their_own_latest_turn() {
+        use std::io::Write;
+
+        let (root, sessions) = catalog_fixture();
+        write_catalog_session(&sessions, "parent", &[]);
+        let fork = sessions.join("fork.jsonl");
+        fs::write(&fork, concat!(
+            r#"{"type":"session_meta","payload":{"id":"fork","cwd":"/tmp/project","source":"cli","forked_from_id":"parent"}}"#,
+            "\n",
+        )).unwrap();
+        let child = sessions.join("child.jsonl");
+        fs::write(&child, concat!(
+            r#"{"type":"session_meta","payload":{"id":"child","cwd":"/tmp/project","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","agent_path":"/root/backend","agent_nickname":"Backend","agent_role":"reviewer"}}}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"parent-turn","turn_attribution":{"initiating_agent_path":null}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"parent-turn","last_agent_message":"Inherited result"}}"#,
+            "\n",
+        )).unwrap();
+
+        let catalog = load_session_catalog_summary_for_root(&sessions);
+        assert_eq!(catalog.sessions.len(), 2);
+        assert!(catalog.sessions.contains_key("parent"));
+        assert!(catalog.sessions.contains_key("fork"));
+        assert_eq!(catalog.projects.values().next().unwrap().session_count, 2);
+        assert_eq!(catalog.session_files["child"], child);
+        assert!(codex_subagents(&sessions, &["other".to_owned()]).is_empty());
+
+        let parent_ids = ["parent".to_owned()];
+        let mut agents = codex_subagents(&sessions, &parent_ids);
+        assert_eq!(agents.len(), 1);
+        let agent = agents.pop().unwrap();
+        assert_eq!(agent.name.as_deref(), Some("Backend"));
+        assert_eq!(agent.role.as_deref(), Some("reviewer"));
+        assert!(agent.activity.status == SubagentStatus::Unknown);
+        assert!(agent.activity.result.is_none());
+
+        let mut transcript = fs::OpenOptions::new().append(true).open(&child).unwrap();
+        writeln!(transcript, "{}", r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"own-turn","turn_attribution":{"initiating_agent_path":"/root"}}}"#).unwrap();
+        let agents = codex_subagents(&sessions, &parent_ids);
+        assert!(agents[0].activity.status == SubagentStatus::Running);
+
+        writeln!(transcript, "{}", r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"own-turn","last_agent_message":"Checks passed"}}"#).unwrap();
+        let agents = codex_subagents(&sessions, &parent_ids);
+        assert!(agents[0].activity.status == SubagentStatus::Completed);
+        assert_eq!(agents[0].activity.result.as_deref(), Some("Checks passed"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn catalog_recovers_unindexed_database_titles_and_preserves_explicit_names() {
         let (root, sessions) = catalog_fixture();
         write_catalog_session(&sessions, "unindexed", &[]);
@@ -1580,12 +2299,17 @@ mod tests {
 
         fs::write(
             root.join("session_index.jsonl"),
-            r#"{"id":"unindexed","thread_name":"Latest explicit rename"}"#,
+            r#"{"id":"unindexed","thread_name":"Latest explicit rename with a title over thirty-two characters"}"#,
         )
         .unwrap();
+        let archive = load_session_catalog_summary_for_root(&sessions);
         assert_eq!(
-            load_session_catalog_summary_for_root(&sessions).sessions["unindexed"].title,
-            "Latest explicit rename"
+            archive.sessions["unindexed"].title,
+            "Latest explicit rename with a title over thirty-two characters"
+        );
+        assert_eq!(
+            archive.native_titles["unindexed"],
+            archive.sessions["unindexed"].title
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -1722,10 +2446,9 @@ mod tests {
              INSERT INTO threads VALUES ('old', '', NULL, 'First user message');",
             )
             .unwrap();
-        assert_eq!(
-            load_session_catalog_summary_for_root(&sessions).sessions["old"].title,
-            "First user message"
-        );
+        let archive = load_session_catalog_summary_for_root(&sessions);
+        assert_eq!(archive.sessions["old"].title, "First user message");
+        assert!(!archive.native_titles.contains_key("old"));
         drop(newer);
         fs::write(root.join("state_5.sqlite"), "unreadable database").unwrap();
         // A transiently unreadable database retains the last successful titles.
@@ -1835,6 +2558,118 @@ mod tests {
     }
 
     #[test]
+    fn codex_archive_terminal_proof_requires_the_exact_thread_and_turn() {
+        use crate::session_domain::TurnStatus;
+        let file = temp_jsonl_file(
+            "native-terminal-proof",
+            &[
+                r#"{"type":"session_meta","payload":{"id":"thread"}}"#,
+                r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"active"}}"#,
+                r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"known","last_agent_message":"Recovered reply","error":null}}"#,
+                r#"{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"stopped"}}"#,
+                r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"failed","error":{"message":"model failed"}}}"#,
+                r#"{"incomplete":"#,
+            ],
+        );
+        assert!(codex_terminal_outcome(&file, "thread", "active").is_none());
+        assert!(codex_terminal_outcome(&file, "elsewhere", "known").is_none());
+        let known = codex_terminal_outcome(&file, "thread", "known").unwrap();
+        assert_eq!(known.status, TurnStatus::Completed);
+        assert_eq!(known.final_text.as_deref(), Some("Recovered reply"));
+        assert_eq!(
+            codex_terminal_outcome(&file, "thread", "stopped")
+                .unwrap()
+                .status,
+            TurnStatus::Cancelled
+        );
+        let failed = codex_terminal_outcome(&file, "thread", "failed").unwrap();
+        assert_eq!(failed.status, TurnStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("model failed"));
+    }
+
+    #[test]
+    fn codex_recovery_releases_only_a_proven_writerless_turn() {
+        use crate::session_domain::TurnStatus;
+        use std::io::Write;
+
+        let (root, sessions) = catalog_fixture();
+        let thread = uuid::Uuid::new_v4().to_string();
+        let rollout = sessions.join(format!("rollout-{thread}.jsonl"));
+        let directory = root.join("thread-writer-locks");
+        fs::create_dir(&directory).unwrap();
+        let coordination = fs::File::create(directory.join(".coordination.lock")).unwrap();
+        let writer_path = directory.join(format!("{thread}.lock"));
+        let writer = fs::File::create(&writer_path).unwrap();
+        let meta = |version: &str| {
+            serde_json::json!({
+                "type": "session_meta", "payload": {
+                    "id": thread, "cwd": "/tmp/project", "cli_version": version,
+                },
+            })
+        };
+        let started = serde_json::json!({
+            "type": "event_msg", "payload": {"type": "task_started", "turn_id": "running"},
+        });
+        fs::write(&rollout, format!("{}\n{started}\n", meta("0.172.0"))).unwrap();
+        let recover = |turn| reconcile_codex_handoff(&root, &rollout, &thread, Some(turn), None);
+        writer.try_lock().unwrap();
+        assert!(recover("running").is_none());
+        drop(writer);
+        fs::remove_file(&writer_path).unwrap();
+
+        coordination.try_lock().unwrap();
+        assert!(recover("running").is_none());
+        coordination.unlock().unwrap();
+        assert!(recover("earlier-turn").is_none());
+        let (id, outcome, guard) = recover("running").unwrap();
+        assert_eq!(id, "running");
+        assert_eq!(outcome.status, TurnStatus::Failed);
+        assert!(outcome.final_text.is_none());
+        assert!(guard.is_some());
+        drop(guard);
+
+        let mut transcript = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+        writeln!(transcript, "{}", serde_json::json!({
+            "type": "event_msg", "payload": {
+                "type": "task_complete", "turn_id": "running", "last_agent_message": "Saved reply",
+            },
+        })).unwrap();
+        drop(transcript);
+        let (_, outcome, guard) = recover("running").unwrap();
+        assert_eq!(outcome.status, TurnStatus::Completed);
+        assert_eq!(outcome.final_text.as_deref(), Some("Saved reply"));
+        assert!(guard.is_none());
+
+        fs::write(&rollout, format!("{}\n{started}\n", meta("0.90.1"))).unwrap();
+        assert!(recover("running").is_none());
+        drop(coordination);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_terminal_activity_waits_for_each_started_turn_to_end() {
+        let file = temp_jsonl_file(
+            "terminal-activity",
+            &[
+                r#"{"type":"session_meta","payload":{"id":"thread"}}"#,
+                r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"older"}}"#,
+                r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"newer"}}"#,
+                r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"older"}}"#,
+            ],
+        );
+        assert_eq!(codex_terminal_busy(&file, "thread"), Some(true));
+        assert_eq!(codex_terminal_busy(&file, "different-thread"), None);
+        use std::io::Write;
+        writeln!(
+            fs::OpenOptions::new().append(true).open(&file).unwrap(),
+            "\n{}",
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"newer"}}"#,
+        )
+        .unwrap();
+        assert_eq!(codex_terminal_busy(&file, "thread"), Some(false));
+    }
+
+    #[test]
     fn load_session_messages_reads_completed_items_without_mirrors_or_compaction() {
         let file = temp_jsonl_file(
             "codex-completed-items",
@@ -1853,7 +2688,15 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0].content, "![Image #1](</tmp/test.png>) fix this");
         assert_eq!(messages[1].content, "checking");
+        assert_eq!(
+            messages[1].assistant_phase,
+            Some(crate::models::AssistantPhase::Commentary),
+        );
         assert_eq!(messages[2].content, "latest reply");
+        assert_eq!(
+            messages[2].assistant_phase,
+            Some(crate::models::AssistantPhase::FinalAnswer),
+        );
         assert_eq!(
             parse_session_summary_file(&file)
                 .unwrap()
@@ -1967,6 +2810,53 @@ mod tests {
                     .all(|message| message.content == "try again")
             );
             assert_ne!(messages[0].id, messages[1].id);
+        }
+    }
+
+    #[test]
+    fn codex_archive_reconciles_delayed_bridge_turn_by_client_id() {
+        use crate::message_projection::MessageProjection;
+
+        let completed_user = r#"{"timestamp":"2026-11-30T10:53:32Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"native-user","client_id":"local-delayed","content":[{"type":"text","text":"send links"}]}}}"#;
+        let mirrored_user = r#"{"timestamp":"2026-11-30T10:53:32Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"send links"}]}}"#;
+        for (first, second) in [
+            (completed_user, mirrored_user),
+            (mirrored_user, completed_user),
+        ] {
+            let file = temp_jsonl_file(
+                "codex-delayed-bridge-turn",
+                &[
+                    r#"{"type":"session_meta","payload":{"id":"codex-thread"}}"#,
+                    r#"{"timestamp":"2026-11-30T10:53:10Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","client_id":"local-earlier","content":[{"type":"text","text":"send links"}]}}}"#,
+                    r#"{"timestamp":"2026-11-30T10:53:10.500Z","type":"event_msg","payload":{"type":"agent_message","message":"[PRD](./prd.md)"}}"#,
+                    r#"{"timestamp":"2026-11-30T10:53:25Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+                    first,
+                    second,
+                    r#"{"timestamp":"2026-11-30T10:53:41Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"[PRD](./prd.md)"}]}}}"#,
+                    r#"{"timestamp":"2026-11-30T10:53:41Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"[PRD](./prd.md)"}]}}"#,
+                ],
+            );
+            let archive = load_session_messages(&file).unwrap().messages;
+            assert_eq!(archive.len(), 4);
+            assert_eq!(archive[2].id, "local-delayed");
+            let mut live_user = archive[2].clone();
+            live_user.created_at = parse_timestamp("2026-11-30T10:53:11Z").unwrap();
+            let mut live_reply = archive[3].clone();
+            live_reply.id = "bridge-reply".to_string();
+            let merged = MessageProjection::from_sources(
+                "bridge-session",
+                archive.clone(),
+                vec![live_user.clone(), live_reply],
+            );
+            assert_eq!(merged.len(), 4);
+            assert_eq!(merged[0].id, "local-earlier");
+            assert_eq!(merged[2].id, "local-delayed");
+            assert_eq!(merged[2].created_at, live_user.created_at);
+            assert_eq!(merged[3].id, "bridge-reply");
+            let refreshed = MessageProjection::from_sources("bridge-session", archive, merged);
+            assert_eq!(refreshed.len(), 4);
+            assert_eq!(refreshed[1].role, MessageRole::Assistant);
+            assert_eq!(refreshed[3].id, "bridge-reply");
         }
     }
 

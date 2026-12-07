@@ -14,8 +14,10 @@ async fn isolated(case: &str) -> Option<PathBuf> {
     ));
     std::fs::create_dir_all(root.join("codex")).unwrap();
     std::fs::write(root.join("codex/config.toml"), "check_for_update_on_startup = false\n[features]\nunbounded_connection_retries = false\n[model_providers.bridge-mock]\nname = \"Local mock\"\nrequest_max_retries = 0\nstream_max_retries = 0\nstream_idle_timeout_ms = 1500\n").unwrap();
-    let result = tokio::time::timeout(
-        Duration::from_secs(300),
+    let child = {
+        // Capture the environment while a fake Codex binary is not installed.
+        #[cfg(unix)]
+        let _lock = crate::adapter::tests::codex_test_lock().await;
         tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -25,6 +27,7 @@ async fn isolated(case: &str) -> Option<PathBuf> {
             .env("OMNI_LLM_EXTENDED_CASE", case)
             .env("OMNI_LLM_EXTENDED_ROOT", &root)
             .env("PI_CODING_AGENT_DIR", root.join("pi"))
+            .env("OMNI_CODE_HOME", root.join("bridge"))
             .env("PI_HTTP_REQUEST_TIMEOUT_SECS", "2")
             .env("CODEX_HOME", root.join("codex"))
             .env("XDG_CONFIG_HOME", root.join("config"))
@@ -41,10 +44,16 @@ async fn isolated(case: &str) -> Option<PathBuf> {
             .env_remove("OMNI_CODE_FCM_SERVICE_ACCOUNT_JSON")
             .env_remove("OMNI_CODE_FCM_SERVICE_ACCOUNT_PATH")
             .env_remove("OMNI_CODE_XIAOMI_APP_SECRET")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output(),
-    )
-    .await;
+            .spawn()
+    };
+    let result = match child {
+        Ok(child) => tokio::time::timeout(Duration::from_secs(300), child.wait_with_output()).await,
+        Err(error) => Ok(Err(error)),
+    };
     let _ = std::fs::remove_dir_all(root);
     let output = result
         .expect("isolated matrix exceeded five minute deadline")

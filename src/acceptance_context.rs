@@ -202,6 +202,7 @@ mod tests {
 
     fn message(id: &str, role: MessageRole, content: &str, offset: i64) -> ChatMessage {
         ChatMessage {
+            assistant_phase: None,
             id: id.into(),
             session_id: "source".into(),
             role,

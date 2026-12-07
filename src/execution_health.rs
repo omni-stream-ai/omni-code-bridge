@@ -27,6 +27,10 @@ pub struct ExecutionHealth {
     pub check_started_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_error: Option<String>,
 }
 
 impl ExecutionHealth {
@@ -38,6 +42,8 @@ impl ExecutionHealth {
             last_checked_at: None,
             check_started_at: None,
             check_error: None,
+            cancel_pending: false,
+            cancel_error: None,
         }
     }
 

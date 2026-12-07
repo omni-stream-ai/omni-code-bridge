@@ -86,6 +86,8 @@ Agent 二进制路径可以通过 `OMNI_CODE_CODEX_BIN` 和 `OMNI_CODE_OPENCODE_
 
 ## HTTP API
 
+Agent 运行时插件的管理接口、安装存储、会话绑定与进程调度见 [Agent 运行时插件技术设计](docs/agent-runtime-plugins.md)。
+
 | 接口 | 说明 |
 | --- | --- |
 | `POST /client-auth/requests` | 申请客户端授权 |
@@ -159,17 +161,21 @@ Agent 二进制路径可以通过 `OMNI_CODE_CODEX_BIN` 和 `OMNI_CODE_OPENCODE_
 - `kiro`：旧版 Kiro 专用 stdio profile 的兼容别名
 - `generic_http`：实验性的 HTTP/SSE ACP endpoint 兼容模式
 
-### Pi Agent Rust SDK
+### Pi Agent（内置官方 Pi CLI）
 
-将会话的 `agent` 设置为 `pi`，即可在同一进程中直接使用 `pi_agent_rust` SDK。
-插件路径通过环境变量传入，多个路径用逗号分隔：
+将会话的 `agent` 设置为 `pi` 时，Bridge 通过 `omni-pi-adapter` 驱动官方 Pi CLI。
+官方 Pi 二进制随 Bridge 归档内置在 `vendor/pi`，用户不需要另外安装 `pi` CLI；
+也可以用 `OMNI_PI_BIN` 指向自己的 Pi 二进制。会话文件默认保存在
+`~/.omni-code/pi-sessions`，可用 `OMNI_PI_SESSION_DIR` 覆盖。
+
+插件路径仍可通过环境变量传入，多个路径用逗号分隔，适配器会转成 Pi 的
+`--extension` 参数：
 
 ```bash
 export PI_EXTENSION_PATHS=/path/to/plugin-a.js,/path/to/plugin-b.js
 ```
 
-这些路径会传给 Pi SDK 的 `SessionOptions.extension_paths`，插件权限和能力确认
-仍由 Pi SDK 的安全策略处理；不需要额外安装 `pi` CLI。
+插件权限和能力确认由 Pi 自身的安全策略处理。
 
 Pi Agent 会把 bridge 供应商配置同步到 Pi 的 `models.json`，包括 `base_url` 和模型。
 格式映射如下：`codex` 使用 OpenAI Responses API，`openai-compatible` 使用 OpenAI
@@ -356,8 +362,8 @@ omni-code-bridge client-auth list --pending
 # 批准指定请求
 omni-code-bridge client-auth approve --request-id <request-id>
 
-# 一次批准全部待审批请求
-omni-code-bridge client-auth approve
+# 或拒绝指定请求
+omni-code-bridge client-auth reject --request-id <request-id>
 ```
 
 3. 客户端轮询 `GET /client-auth/requests/{request_id}`，直到 `status` 变为 `approved` 并返回 `token`

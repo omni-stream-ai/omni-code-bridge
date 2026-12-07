@@ -122,7 +122,7 @@ pub(super) async fn analyze(
                         std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".codex"))
                     });
                 if home.as_deref().is_some_and(|home| {
-                    codex_writer_busy(
+                    crate::session_store::codex_writer_busy(
                         home,
                         session
                             .runtime_session_ref
@@ -162,6 +162,7 @@ pub(super) async fn analyze(
         Arc::clone(&state),
         session.id.clone(),
         CreateTurnCommand {
+            body_parts: None,
             command_id: format!("acceptance-analysis-{}", input.request_id),
             turn_id: format!("analysis-{}", input.request_id),
             user_message_id: format!("analysis-input-{}", input.request_id),
@@ -189,22 +190,6 @@ fn tail(value: &str, limit: usize) -> String {
         .chars()
         .rev()
         .collect()
-}
-
-fn codex_writer_busy(home: &std::path::Path, thread_id: &str) -> bool {
-    let Ok(id) = Uuid::parse_str(thread_id) else {
-        return false;
-    };
-    let path = home.join("thread-writer-locks").join(format!("{id}.lock"));
-    let Ok(file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-    else {
-        return false;
-    };
-    // A stale lock file is harmless; only a live exclusive owner blocks resume.
-    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 fn brief(value: &str, limit: usize) -> String {
@@ -332,6 +317,7 @@ mod tests {
 
     #[test]
     fn writer_probe_distinguishes_an_active_owner_from_a_stale_file() {
+        use crate::session_store::codex_writer_busy;
         let home = std::env::temp_dir().join(format!("analysis-writer-{}", Uuid::new_v4()));
         let id = Uuid::new_v4().to_string();
         std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
@@ -591,6 +577,7 @@ mod tests {
             .create_domain_turn(
                 &source.id,
                 &CreateTurnCommand {
+                    body_parts: None,
                     command_id: "existing-command".into(),
                     turn_id: "existing-turn".into(),
                     user_message_id: "existing-input".into(),

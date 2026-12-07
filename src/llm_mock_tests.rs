@@ -409,6 +409,8 @@ async fn settings(state: &AppState, server: &Server, key: &str, model: &str, for
                 enabled: true,
                 priority: 0,
             }]),
+            agent_runtime_policy: None,
+            agent_runtime_policy_overrides: None,
         })
         .await
         .unwrap();
@@ -421,6 +423,7 @@ async fn send(state: &Arc<AppState>, session: &str, content: &str) {
         .create_domain_turn(
             session,
             &crate::session_domain::CreateTurnCommand {
+                body_parts: None,
                 command_id: uuid::Uuid::new_v4().to_string(),
                 turn_id: turn_id.clone(),
                 user_message_id: message_id.clone(),
@@ -781,6 +784,8 @@ async fn bridge_switch_matrix(root: &Path, first: &Server, second: &Server) {
                     ai_approval: None,
                     acp_servers: None,
                     model_providers: Some(vec![invalid]),
+                    agent_runtime_policy: None,
+                    agent_runtime_policy_overrides: None,
                 })
                 .await
                 .is_err()

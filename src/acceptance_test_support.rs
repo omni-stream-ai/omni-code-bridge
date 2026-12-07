@@ -50,6 +50,7 @@ impl Fixture {
         let state = Arc::new(state);
         let record = state
             .request_client_auth(ClientAuthRequestInput {
+                device_kind: None,
                 client_id: "acceptance-test".into(),
                 device_name: None,
             })

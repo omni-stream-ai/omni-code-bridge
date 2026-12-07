@@ -22,10 +22,46 @@ fn settings(memory: &Memory) -> Value {
 }
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new().route(
-        "/workspace-agent/analysis-settings",
-        get(get_settings).put(update_settings),
-    )
+    Router::new()
+        .route(
+            "/workspace-agent/analysis-settings",
+            get(get_settings).put(update_settings),
+        )
+        .route(
+            "/workspace-agent/automatic-analysis",
+            axum::routing::put(set_automatic_analysis),
+        )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutomaticAnalysisInput {
+    enabled: bool,
+    #[serde(default)]
+    initialize_only: bool,
+}
+
+async fn set_automatic_analysis(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<AutomaticAnalysisInput>,
+) -> Result<Json<ApiResponse<Value>>, ApiError> {
+    crate::api::authorize_request(&headers, &state).await?;
+    let mut memory = state.workspace_agent.memory.lock().await;
+    let enabled = if input.initialize_only {
+        memory.automatic_analysis_enabled.unwrap_or(input.enabled)
+    } else {
+        input.enabled
+    };
+    if memory.automatic_analysis_enabled != Some(enabled) {
+        let mut next = memory.clone();
+        next.automatic_analysis_enabled = Some(enabled);
+        state.workspace_agent.save(&next).await.map_err(failure)?;
+        *memory = next;
+    }
+    Ok(Json(ApiResponse {
+        data: json!({"enabled": enabled}),
+    }))
 }
 
 async fn get_settings(

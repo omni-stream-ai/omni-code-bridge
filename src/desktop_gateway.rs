@@ -91,7 +91,11 @@ async fn issue_ticket(
         ));
     }
     let mut auth = HeaderMap::new();
-    for key in [header::AUTHORIZATION.as_str(), "x-omni-code-client-id"] {
+    for key in [
+        header::AUTHORIZATION.as_str(),
+        "x-omni-code-client-id",
+        "x-omni-local-verified",
+    ] {
         if let Some(value) = headers.get(key) {
             auth.insert(
                 axum::http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
@@ -277,7 +281,11 @@ async fn issue_evidence_ticket(
         .await
         .map_err(|e| error(StatusCode::NOT_FOUND, e.to_string()))?;
     let mut auth = HeaderMap::new();
-    for key in [header::AUTHORIZATION.as_str(), "x-omni-code-client-id"] {
+    for key in [
+        header::AUTHORIZATION.as_str(),
+        "x-omni-code-client-id",
+        "x-omni-local-verified",
+    ] {
         if let Some(value) = headers.get(key) {
             auth.insert(
                 axum::http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
@@ -585,6 +593,7 @@ async fn relay(
                 if !matches!(tokio::time::timeout(Duration::from_secs(2), upstream.send(message)).await, Ok(Ok(()))) { break; }
             }
             message = upstream.next() => {
+                if validate_grant(&state, &grant).await.is_err() { break; }
                 let message = match message {
                     Some(Ok(UpstreamMessage::Binary(data))) => {
                         // RFB is a byte stream. Keep every downstream WS message

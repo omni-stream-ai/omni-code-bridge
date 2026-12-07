@@ -2,6 +2,7 @@
 use super::*;
 
 impl AcceptanceStore {
+    #[cfg(test)]
     pub async fn retry_automation(
         self: &Arc<Self>,
         state: Arc<AppState>,

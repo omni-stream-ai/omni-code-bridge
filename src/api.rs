@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     io,
     path::{Path as StdPath, PathBuf},
@@ -8,17 +9,52 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::DefaultBodyLimit,
     extract::Multipart,
-    extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::Next,
     response::{
         IntoResponse,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post, put},
 };
+
+const MIN_CLIENT_PROTOCOL: u32 = 1;
+const MAX_CLIENT_PROTOCOL: u32 = 1;
+const CLIENT_PROTOCOL_HEADER: &str = "x-omni-client-protocol";
+
+pub(crate) async fn enforce_client_protocol(
+    request: Request,
+    next: Next,
+) -> axum::response::Response {
+    let read_only = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    if !read_only
+        && let Some(header) = request.headers().get(CLIENT_PROTOCOL_HEADER)
+        && !header
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_some_and(|version| (MIN_CLIENT_PROTOCOL..=MAX_CLIENT_PROTOCOL).contains(&version))
+    {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            Json(serde_json::json!({
+                "error": "incompatible_client_protocol",
+                "version": env!("CARGO_PKG_VERSION"),
+                "min_client_protocol": MIN_CLIENT_PROTOCOL,
+                "max_client_protocol": MAX_CLIENT_PROTOCOL,
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use tokio_stream::wrappers::BroadcastStream;
@@ -40,17 +76,24 @@ use crate::{
     pi_plugin_store::{InstallPiPluginInput, PiPlugin, UpdatePiPluginInput},
     session_domain::{CreateTurnCommand, SteerTurnCommand},
     session_domain_store::DomainStoreError,
+    session_uploads::{self, UploadClaims},
 };
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .merge(crate::mcp_api::router())
+        .merge(crate::agent_resources::router())
+        .merge(crate::agent_plugins::router())
+        .merge(crate::agent_runtime_plugins::router())
+        .merge(crate::built_in_plugins::router())
         .merge(crate::workspace_agent::router())
         .merge(crate::acceptance_api::router())
         .merge(crate::project_runtime::api::router())
         .merge(crate::desktop_gateway::router())
+        .merge(crate::mobile_adb::router())
         .route("/health", get(health))
-        .route("/files", get(get_file_by_path))
+        .route("/v2/connection", get(connection_info))
+        .route("/files", get(get_file_by_path).put(put_file_by_path))
         .route("/files/info", get(get_file_info))
         .route("/files/completions", get(list_file_completions))
         .route("/uploads", post(upload_file))
@@ -60,7 +103,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/client-auth/requests", post(request_client_auth))
         .route(
             "/client-auth/requests/{request_id}",
-            get(get_client_auth_request),
+            get(get_client_auth_request).delete(withdraw_client_auth_request),
         )
         .route("/settings", get(get_settings).put(update_settings))
         .route(
@@ -104,9 +147,29 @@ pub fn router() -> Router<Arc<AppState>> {
             get(list_domain_sessions).post(create_session),
         )
         .route("/v2/codex/profiles", get(list_codex_profiles))
+        .route("/v2/session-status", get(crate::session_status::get))
+        .route("/v2/scheduled-tasks", get(crate::scheduled_tasks::get))
+        .route("/v2/usage", get(get_usage))
+        .route(
+            "/v2/sessions/{id}/information",
+            get(get_session_information),
+        )
+        .route(
+            "/v2/sessions/{id}/activity-status",
+            get(crate::session_status::get_session),
+        )
+        .route(
+            "/v2/sessions/{id}/goal",
+            post(crate::session_status::update_goal),
+        )
+        .route(
+            "/v2/sessions/{id}/background-tasks/stop",
+            post(crate::session_status::stop_process),
+        )
         .route("/v2/sessions/events", get(all_domain_session_events))
         .route("/v2/sessions/{id}", get(get_session).patch(update_session))
         .route("/v2/sessions/{id}/cancel", post(cancel_session_reply))
+        .route("/v2/sessions/{id}/fork", post(fork_codex_session))
         .route(
             "/v2/sessions/{id}/turns/{turn_id}/check",
             post(check_session_execution),
@@ -138,6 +201,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/{id}/read-state",
             put(mark_domain_session_read),
+        )
+        .route("/v2/sessions/{id}/commands", post(submit_session_command))
+        .route(
+            "/v2/sessions/{id}/commands/{command_id}",
+            get(domain_command_result),
         )
         .route("/v2/sessions/{id}/turns", post(create_domain_turn))
         .route(
@@ -229,8 +297,8 @@ fn pi_plugin_error(error: anyhow::Error) -> ApiError {
 
 #[derive(Debug, Deserialize, Default)]
 struct DomainEventQuery {
-    #[serde(default)]
-    after: i64,
+    after: Option<String>,
+    format: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -244,6 +312,7 @@ struct DomainStateQuery {
     #[serde(default = "default_domain_turn_limit")]
     limit: usize,
     before_sequence: Option<i64>,
+    format: Option<String>,
 }
 
 fn default_domain_turn_limit() -> usize {
@@ -384,7 +453,47 @@ async fn health() -> impl IntoResponse {
         "ok": true,
         "service": "omni-code-bridge",
         "version": env!("CARGO_PKG_VERSION"),
+        "min_client_protocol": MIN_CLIENT_PROTOCOL,
+        "max_client_protocol": MAX_CLIENT_PROTOCOL,
     }))
+}
+
+async fn connection_info(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_request(&headers, &state).await?;
+    static COMPUTER_NAME: tokio::sync::OnceCell<Option<String>> =
+        tokio::sync::OnceCell::const_new();
+    let name = COMPUTER_NAME
+        .get_or_init(|| async {
+            let output = tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::process::Command::new("hostname")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|output| output.status.success());
+            let name = output
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .or_else(|| std::env::var("COMPUTERNAME").ok())
+                .or_else(|| std::env::var("HOSTNAME").ok())?;
+            let name: String = name
+                .trim()
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(128)
+                .collect();
+            (!name.is_empty()).then_some(name)
+        })
+        .await;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "computer_name": name })),
+    ))
 }
 
 async fn get_file_by_path(
@@ -393,7 +502,7 @@ async fn get_file_by_path(
     Query(query): Query<FileQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     authorize_request(&headers, &state).await?;
-    let file_path = resolve_authorized_file_path(&state, &query).await?;
+    let file_path = resolve_public_file_path(&state, &query).await?;
     let file = tokio::fs::File::open(&file_path)
         .await
         .map_err(|error| map_file_resolution_error(&query.path, error))?;
@@ -424,13 +533,30 @@ async fn get_file_by_path(
     Ok((StatusCode::OK, headers, Body::from_stream(chunks)))
 }
 
+async fn put_file_by_path(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<FileQuery>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    authorize_request(&headers, &state).await?;
+    let path = resolve_public_file_path(&state, &query).await?;
+    tokio::fs::write(&path, &body)
+        .await
+        .map_err(|error| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("failed to write file: {error}"),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn get_file_info(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Query(query): Query<FileQuery>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
     authorize_request(&headers, &state).await?;
-    let path = resolve_authorized_file_path(&state, &query).await?;
+    let path = resolve_public_file_path(&state, &query).await?;
     let metadata = tokio::fs::metadata(&path)
         .await
         .map_err(|error| map_file_resolution_error(&query.path, error))?;
@@ -462,13 +588,28 @@ async fn upload_file(
     authorize_request(&headers, &state).await?;
 
     let mut uploaded = None;
+    let mut session_id = None;
     while let Some(field) = multipart.next_field().await.map_err(|error| ApiError {
         status: StatusCode::BAD_REQUEST,
         message: format!("invalid multipart payload: {error}"),
     })? {
-        let field_name = field.name().map(ToString::to_string);
-        if field_name.as_deref() != Some("file") {
-            continue;
+        match field.name() {
+            Some("session_id") if session_id.is_none() => {
+                let value = field
+                    .text()
+                    .await
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid upload session".into()))?;
+                if value.trim().is_empty() {
+                    return Err((StatusCode::BAD_REQUEST, "Invalid upload session".into()).into());
+                }
+                session_id = Some(value);
+                continue;
+            }
+            Some("file") if uploaded.is_none() => {}
+            Some("session_id" | "file") => {
+                return Err((StatusCode::BAD_REQUEST, "Repeated upload field".into()).into());
+            }
+            _ => continue,
         }
 
         let original_file_name = field
@@ -484,7 +625,6 @@ async fn upload_file(
             message: format!("failed to read uploaded file: {error}"),
         })?;
         uploaded = Some((original_file_name, content_type, bytes));
-        break;
     }
 
     let Some((original_file_name, content_type, bytes)) = uploaded else {
@@ -496,6 +636,56 @@ async fn upload_file(
 
     let id = uuid::Uuid::new_v4().to_string().replace('-', "");
     let file_name = sanitize_upload_file_name(&original_file_name);
+    if let Some(session_id) = session_id {
+        ensure_upload_session(&state, &session_id).await?;
+        let uploader = read_client_id(&headers)?.to_owned();
+        let content_type = if content_type == "application/octet-stream" {
+            content_type_for_upload_name(&original_file_name).to_owned()
+        } else {
+            content_type
+        };
+        let mut stored_id = format!("{}{id}", session_uploads::ID_PREFIX);
+        if let Some(extension) = StdPath::new(&file_name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            && !extension.is_empty()
+            && extension.len() <= 12
+            && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            stored_id.push('.');
+            stored_id.push_str(extension);
+        }
+        let url = format!("/uploads/{stored_id}");
+        let absolute_url = absolute_url_from_headers(&headers, &url);
+        let upload_claim = uuid::Uuid::new_v4().simple().to_string();
+        let size_bytes = bytes.len() as u64;
+        let data = tokio::task::spawn_blocking(move || {
+            let upload = session_uploads::StagedUpload {
+                id: &stored_id,
+                session_id: &session_id,
+                uploader: &uploader,
+                claim: &upload_claim,
+                file_name: &file_name,
+                content_type: &content_type,
+                bytes: &bytes,
+            };
+            persist_staged_upload(&state, &upload)?;
+            Ok::<_, ApiError>(UploadedFileResponse {
+                id: stored_id,
+                file_name,
+                content_type,
+                size_bytes,
+                url,
+                absolute_url,
+                local_path: None,
+                upload_claim: Some(upload_claim),
+            })
+        })
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
+        return Ok((StatusCode::CREATED, Json(ApiResponse { data })));
+    }
+
     let stored_name = format!("{id}-{file_name}");
     let upload_dir = uploads_dir();
     tokio::fs::create_dir_all(&upload_dir)
@@ -508,7 +698,6 @@ async fn upload_file(
 
     let url = format!("/uploads/{stored_name}");
     let absolute_url = absolute_url_from_headers(&headers, &url);
-    let local_path = path.display().to_string();
     Ok((
         StatusCode::CREATED,
         Json(ApiResponse {
@@ -519,18 +708,97 @@ async fn upload_file(
                 size_bytes: bytes.len() as u64,
                 url,
                 absolute_url,
-                local_path,
+                local_path: Some(path.display().to_string()),
+                upload_claim: None,
             },
         }),
     ))
 }
 
-async fn download_uploaded_file(Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+fn persist_staged_upload(
+    state: &AppState,
+    upload: &session_uploads::StagedUpload<'_>,
+) -> Result<(), ApiError> {
+    use std::io::Write;
+
+    let root = state.session_upload_root();
+    let path = root.join(upload.id);
+    let io_error = |error: io::Error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    std::fs::create_dir_all(root).map_err(io_error)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(io_error)?;
+    let result = (|| -> Result<(), ApiError> {
+        file.write_all(upload.bytes).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+        #[cfg(unix)]
+        std::fs::File::open(root)
+            .and_then(|directory| directory.sync_all())
+            .map_err(io_error)?;
+        state
+            .register_session_upload(upload)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+fn upload_not_found() -> ApiError {
+    (StatusCode::NOT_FOUND, "Uploaded file not found".into()).into()
+}
+
+async fn ensure_upload_session(state: &AppState, session_id: &str) -> Result<(), ApiError> {
+    if crate::workspace_agent::session_management::is_deleted(state, session_id).await
+        || state.find_session(session_id).await.is_none()
+    {
+        return Err((StatusCode::NOT_FOUND, "Session not found".into()).into());
+    }
+    Ok(())
+}
+
+async fn download_uploaded_file(
+    Path(id): Path<String>,
+    request_headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
     let file_name = sanitize_upload_lookup_id(&id).ok_or(ApiError {
         status: StatusCode::BAD_REQUEST,
         message: "invalid upload id".to_string(),
     })?;
-    let path = uploads_dir().join(&file_name);
+    let scoped = if session_uploads::scoped_id(&id) {
+        authorize_request(&request_headers, &state).await?;
+        let upload = state
+            .session_upload(&id)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?
+            .ok_or_else(upload_not_found)?;
+        let claim = request_headers
+            .get(session_uploads::CLAIM_HEADER)
+            .and_then(|value| value.to_str().ok());
+        if !upload.can_read(read_client_id(&request_headers)?, claim)
+            || ensure_upload_session(&state, &upload.session_id)
+                .await
+                .is_err()
+        {
+            return Err(upload_not_found());
+        }
+        Some(upload)
+    } else {
+        None
+    };
+    let path = if scoped.is_some() {
+        state.session_upload_root().join(&file_name)
+    } else {
+        uploads_dir().join(&file_name)
+    };
     let bytes = tokio::fs::read(&path).await.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             ApiError {
@@ -546,14 +814,38 @@ async fn download_uploaded_file(Path(id): Path<String>) -> Result<impl IntoRespo
     })?;
 
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type_for_path(&path)),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
+    if let Some(upload) = scoped {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(&upload.content_type)
+                .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+    } else {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type_for_path(&path)),
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
+    }
     Ok((StatusCode::OK, headers, Body::from(bytes)))
 }
 
@@ -562,9 +854,34 @@ async fn get_settings(headers: HeaderMap, State(state): State<Arc<AppState>>) ->
         return error.into_response();
     }
     Json(ApiResponse {
-        data: state.bridge_settings().await,
+        data: public_bridge_settings(state.bridge_settings().await),
     })
     .into_response()
+}
+
+fn public_bridge_settings(settings: crate::bridge_settings::BridgeSettings) -> serde_json::Value {
+    let mut runtime_settings = settings.clone();
+    crate::agent_runtime_plugins::merge_acp_servers(&mut runtime_settings);
+    let acp_agent_providers = runtime_settings
+        .acp_servers
+        .into_iter()
+        .filter(|server| server.enabled)
+        .map(|server| {
+            serde_json::json!({
+                "id": server.id,
+                "name": server.name,
+                "format": crate::models::ApiFormat::Acp,
+                "model": server.default_model,
+                "priority": server.priority,
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut data = serde_json::to_value(settings).expect("valid Bridge settings");
+    if let Some(fields) = data.as_object_mut() {
+        fields.remove("agent_runtime_plugins");
+    }
+    data["acp_agent_providers"] = serde_json::json!(acp_agent_providers);
+    data
 }
 
 async fn update_settings(
@@ -577,7 +894,9 @@ async fn update_settings(
         .update_bridge_settings(input)
         .await
         .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-    Ok(Json(ApiResponse { data: settings }))
+    Ok(Json(ApiResponse {
+        data: public_bridge_settings(settings),
+    }))
 }
 
 async fn get_ai_approval_prompt(
@@ -641,7 +960,15 @@ async fn list_sessions(
         return error.into_response();
     }
     Json(ApiResponse {
-        data: state.list_sessions().await,
+        data: {
+            let hidden = crate::workspace_agent::session_management::hidden_sessions(&state).await;
+            state
+                .list_sessions()
+                .await
+                .into_iter()
+                .filter(|session| !hidden.contains(&session.id))
+                .collect::<Vec<_>>()
+        },
     })
     .into_response()
 }
@@ -659,16 +986,36 @@ async fn list_projects(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct CreateSessionRequest {
+    #[serde(flatten)]
+    input: CreateSessionInput,
+    runtime_plugin_id: Option<String>,
+}
+
 async fn create_session(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
-    Json(input): Json<CreateSessionInput>,
+    Json(input): Json<CreateSessionRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     authorize_request(&headers, &state).await?;
     let session = state
-        .create_session(input)
+        .create_user_session_with_runtime(input.input, input.runtime_plugin_id.as_deref())
         .await
         .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    Ok((StatusCode::CREATED, Json(ApiResponse { data: session })))
+}
+
+async fn fork_codex_session(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_request(&headers, &state).await?;
+    let session = state
+        .fork_codex_session(&id)
+        .await
+        .map_err(domain_store_api_error)?;
     Ok((StatusCode::CREATED, Json(ApiResponse { data: session })))
 }
 
@@ -701,10 +1048,12 @@ async fn list_project_sessions(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ApiResponse<Vec<crate::models::SessionSummary>>>, ApiError> {
     authorize_request_status(&headers, &state).await?;
-    let sessions = state.list_project_sessions(&id).await.ok_or(ApiError {
+    let mut sessions = state.list_project_sessions(&id).await.ok_or(ApiError {
         status: StatusCode::NOT_FOUND,
         message: "project not found".to_string(),
     })?;
+    let hidden = crate::workspace_agent::session_management::hidden_sessions(&state).await;
+    sessions.retain(|session| !hidden.contains(&session.id));
     Ok(Json(ApiResponse { data: sessions }))
 }
 
@@ -714,11 +1063,30 @@ async fn get_session(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ApiResponse<crate::models::SessionDetail>>, ApiError> {
     authorize_request_status(&headers, &state).await?;
+    if crate::workspace_agent::session_management::is_deleted(&state, &id).await {
+        return Err((StatusCode::NOT_FOUND, "Session no longer exists".into()).into());
+    }
     let session = state.get_session(&id).await.ok_or(ApiError {
         status: StatusCode::NOT_FOUND,
         message: "session not found".to_string(),
     })?;
     Ok(Json(ApiResponse { data: session }))
+}
+
+async fn get_session_information(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<ApiResponse<crate::session_information::SessionInformation>>, ApiError> {
+    authorize_request_status(&headers, &state).await?;
+    if crate::workspace_agent::session_management::is_deleted(&state, &id).await {
+        return Err((StatusCode::NOT_FOUND, "Session no longer exists".into()).into());
+    }
+    let data = state.session_information(&id).await.ok_or(ApiError {
+        status: StatusCode::NOT_FOUND,
+        message: "session not found".into(),
+    })?;
+    Ok(Json(ApiResponse { data }))
 }
 
 async fn trigger_client_message(
@@ -742,6 +1110,9 @@ async fn list_messages(
     Query(query): Query<MessageListQuery>,
 ) -> Result<Json<ApiResponse<MessageListPage>>, ApiError> {
     authorize_request_status(&headers, &state).await?;
+    if crate::workspace_agent::session_management::is_deleted(&state, &id).await {
+        return Err((StatusCode::NOT_FOUND, "Session no longer exists".into()).into());
+    }
     let messages = state.list_messages(&id).await.ok_or(ApiError {
         status: StatusCode::NOT_FOUND,
         message: "session not found".to_string(),
@@ -978,8 +1349,13 @@ async fn update_session(
             message: err,
         })?;
     if let Some(mode) = input.approval_mode {
-        session = state.update_session_approval_mode(&id, mode).await
-            .map_err(|message| ApiError { status: StatusCode::BAD_REQUEST, message })?;
+        session = state
+            .update_session_approval_mode(&id, mode)
+            .await
+            .map_err(|message| ApiError {
+                status: StatusCode::BAD_REQUEST,
+                message,
+            })?;
     }
     Ok(Json(ApiResponse { data: session }))
 }
@@ -1007,14 +1383,29 @@ async fn mark_session_read(
     Ok(Json(ApiResponse { data: session }))
 }
 
+// Once accepted, cancellation must release the provider writer even when the
+// HTTP client disconnects during the provider's interruption grace period.
+async fn cancel_requested_turn(
+    state: Arc<AppState>,
+    session_id: String,
+    turn_id: Option<String>,
+) -> Result<bool, String> {
+    tokio::spawn(async move {
+        state
+            .cancel_turn_if_current(&session_id, turn_id.as_deref())
+            .await
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 async fn cancel_session_reply(
     Path(id): Path<String>,
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, ApiError> {
     authorize_request(&headers, &state).await?;
-    let cancelled = state
-        .cancel_turn(&id)
+    let cancelled = cancel_requested_turn(state, id, None)
         .await
         .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
     Ok(Json(ApiResponse {
@@ -1056,8 +1447,7 @@ async fn recover_domain_turn(
         .as_ref()
         .is_some_and(|snapshot| snapshot.turns.iter().any(|turn| turn.id == command.turn_id));
     if !already_created {
-        state
-            .cancel_turn_if_current(&id, Some(&turn_id))
+        cancel_requested_turn(Arc::clone(&state), id.clone(), Some(turn_id))
             .await
             .map_err(|error| (StatusCode::CONFLICT, error))?;
     }
@@ -1070,8 +1460,7 @@ async fn cancel_domain_turn(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, ApiError> {
     authorize_request(&headers, &state).await?;
-    let cancelled = state
-        .cancel_turn_if_current(&id, Some(&turn_id))
+    let cancelled = cancel_requested_turn(state, id, Some(turn_id))
         .await
         .map_err(|error| (StatusCode::CONFLICT, error))?;
     Ok(Json(ApiResponse {
@@ -1083,13 +1472,16 @@ async fn list_agents(headers: HeaderMap, State(state): State<Arc<AppState>>) -> 
     if let Err(error) = authorize_request(&headers, &state).await {
         return error.into_response();
     }
-    let agents = vec![
+    let mut agents = vec![
         agent_summary(&state, AgentKind::Codex).await,
         agent_summary(&state, AgentKind::ClaudeCode).await,
         agent_summary(&state, AgentKind::OpenCode).await,
         agent_summary(&state, AgentKind::Acp).await,
         agent_summary(&state, AgentKind::Pi).await,
     ];
+    agents.extend(crate::agent_runtime_plugins::additional_agents(
+        &state.bridge_settings().await,
+    ));
     Json(ApiResponse { data: agents }).into_response()
 }
 
@@ -1097,43 +1489,100 @@ async fn list_agent_commands(
     headers: HeaderMap,
     Query(query): Query<AgentCommandsQuery>,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    if let Err(error) = authorize_request(&headers, &state).await {
-        return error.into_response();
-    }
-    let mut codex = agent_commands_summary(AgentKind::Codex);
-    let project_root = if let Some(session_id) = query.session_id.as_deref() {
-        state.project_root_path_for_session(session_id).await.ok()
-    } else if let Some(project_id) = query.project_id.as_deref() {
-        state
-            .list_projects()
-            .await
-            .into_iter()
-            .find(|project| project.id == project_id)
-            .map(|project| project.root_path)
-    } else {
-        None
+) -> Result<Json<ApiResponse<Vec<AgentCommandsSummary>>>, ApiError> {
+    authorize_request(&headers, &state).await?;
+    let session = match query.session_id.as_deref() {
+        Some(id) => state.find_session(id).await,
+        None => None,
     };
-    if let Some(project_root) = project_root
-        && let Ok(skills) = adapter::list_codex_skills(StdPath::new(&project_root)).await
-    {
-        codex
-            .commands
-            .extend(skills.into_iter().map(|skill| AgentCommandSummary {
-                name: format!("${}", skill.name),
-                args_hint: None,
-                description: skill.description,
-                forwarding: AgentCommandForwarding::Native,
-            }));
-    }
-    let commands = vec![
-        codex,
-        agent_commands_summary(AgentKind::ClaudeCode),
-        agent_commands_summary(AgentKind::OpenCode),
-        agent_commands_summary(AgentKind::Acp),
-        agent_commands_summary(AgentKind::Pi),
+    let (project_id, agent) = match session.as_ref() {
+        Some(session) => (Some(session.project_id.as_str()), Some(session.agent)),
+        None if query.session_id.is_none() => (query.project_id.as_deref(), query.agent),
+        None => (None, None),
+    };
+    let project = match project_id {
+        Some(id) => state.find_project(id).await,
+        None => None,
+    };
+    let kinds = [
+        AgentKind::Codex,
+        AgentKind::ClaudeCode,
+        AgentKind::OpenCode,
+        AgentKind::Acp,
+        AgentKind::Pi,
     ];
-    Json(ApiResponse { data: commands }).into_response()
+    let commands = futures_util::future::try_join_all(kinds.into_iter().map(|kind| {
+        let project = project.as_ref();
+        let session = session.as_ref();
+        let resources = &state.agent_resources;
+        let state = &state;
+        let requested_runtime = query.runtime_plugin_id.as_deref();
+        async move {
+            let mut summary = agent_commands_summary(kind);
+            let Some(project) = project.filter(|_| agent.is_none_or(|agent| agent == kind)) else {
+                return Ok(summary);
+            };
+            let policy = match session {
+                Some(session) => resources.for_session(session).await,
+                None => resources.for_project(kind, &project.id).await,
+            }
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            if policy.skills == crate::agent_resources::Selection::Off {
+                return Ok(summary);
+            }
+            let profile_id = session.and_then(|session| session.profile_id.as_deref());
+            let runtime = if session.is_none()
+                && let Some(id) = requested_runtime
+            {
+                crate::agent_runtime_plugins::launch_for_plugin(
+                    &state.bridge_settings().await,
+                    id,
+                    kind,
+                )
+                .map(Some)
+            } else {
+                state
+                    .native_agent_launch_for_session(
+                        kind,
+                        session.map(|session| session.id.as_str()),
+                    )
+                    .await
+            };
+            let runtime = match runtime {
+                Ok(runtime) => runtime,
+                Err(_) => return Ok(summary),
+            };
+            if let Ok(skills) = adapter::list_agent_skills(
+                StdPath::new(&project.root_path),
+                kind,
+                profile_id,
+                runtime.as_ref(),
+            )
+            .await
+            {
+                let mut names = std::collections::HashSet::new();
+                let allowed = skills
+                    .into_iter()
+                    .filter(|skill| policy.skills.allows(&skill.name));
+                summary.commands.extend(allowed.filter_map(|skill| {
+                    let name = format!("${}", skill.name);
+                    names.insert(name.clone()).then_some(AgentCommandSummary {
+                        name,
+                        args_hint: None,
+                        description: skill.description,
+                        forwarding: if kind == AgentKind::Codex {
+                            AgentCommandForwarding::Native
+                        } else {
+                            AgentCommandForwarding::Bridge
+                        },
+                    })
+                }));
+            }
+            Ok::<_, ApiError>(summary)
+        }
+    }))
+    .await?;
+    Ok(Json(ApiResponse { data: commands }))
 }
 
 async fn get_acp_agent_diagnostic(
@@ -1145,7 +1594,7 @@ async fn get_acp_agent_diagnostic(
         return error.into_response();
     }
     let _refresh = query.refresh;
-    let settings = state.bridge_settings().await;
+    let settings = state.agent_runtime_settings().await;
     if query.all && query.provider_id.is_some() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1288,13 +1737,18 @@ async fn install_agent_handler(
     if let Err(error) = authorize_request(&headers, &state).await {
         return error.into_response();
     }
-    let result = adapter::install_agent(input.agent).await;
+    let result =
+        crate::agent_runtime_plugins::install_from_agent_catalog(&state, input.agent).await;
     Json(ApiResponse { data: result }).into_response()
 }
 
 async fn agent_summary(state: &Arc<AppState>, kind: AgentKind) -> AgentSummary {
+    let settings = state.agent_runtime_settings().await;
     let (id, label, aliases, selectable, default_selected, compatible_formats, binary_name) =
         agent_descriptor(kind);
+    let selectable = selectable
+        && (crate::agent_runtime_plugins::native_enabled(&settings, kind)
+            || kind == AgentKind::Acp && settings.acp_servers.iter().any(|server| server.enabled));
     if matches!(kind, AgentKind::Custom) {
         return AgentSummary {
             kind,
@@ -1314,7 +1768,6 @@ async fn agent_summary(state: &Arc<AppState>, kind: AgentKind) -> AgentSummary {
     }
     let (installed, installed_path, readiness_message, acp_diagnostic) =
         if matches!(kind, AgentKind::Acp) {
-            let settings = state.bridge_settings().await;
             let summary = adapter::summarize_acp_agent(&settings).await;
             (
                 summary.installed,
@@ -1323,18 +1776,30 @@ async fn agent_summary(state: &Arc<AppState>, kind: AgentKind) -> AgentSummary {
                 summary.diagnostic,
             )
         } else if matches!(kind, AgentKind::Pi) {
+            let status = crate::agent_runtime_plugins::native_runtime_status(&settings, kind);
             (
-                true,
-                None,
+                status.installed,
+                status
+                    .installed_path
+                    .map(|path| path.to_string_lossy().into_owned()),
                 adapter::agent_readiness_message(kind).await,
                 None,
             )
         } else {
-            let installed_path = adapter::find_executable_in_path(binary_name);
+            let installed_path = if matches!(
+                kind,
+                AgentKind::Codex | AgentKind::ClaudeCode | AgentKind::OpenCode
+            ) {
+                let status = crate::agent_runtime_plugins::native_runtime_status(&settings, kind);
+                (status.installed, status.installed_path)
+            } else {
+                let installed_path = adapter::find_executable_in_path(binary_name);
+                (installed_path.is_some(), installed_path)
+            };
             let readiness_message = adapter::agent_readiness_message(kind).await;
             (
-                installed_path.is_some(),
-                installed_path.map(|p| p.display().to_string()),
+                installed_path.0,
+                installed_path.1.map(|p| p.display().to_string()),
                 readiness_message,
                 None,
             )
@@ -1652,6 +2117,33 @@ async fn list_pi_extension_commands(
     Ok(Json(ApiResponse { data: commands }))
 }
 
+fn guard_session_stream<T>(
+    events: impl Stream<Item = T>,
+    headers: HeaderMap,
+    state: Arc<AppState>,
+) -> impl Stream<Item = T> {
+    let auth = Arc::new((headers, state));
+    let idle_auth = Arc::clone(&auth);
+    events
+        .take_while(move |_| {
+            let auth = Arc::clone(&auth);
+            async move { authorize_request(&auth.0, &auth.1).await.is_ok() }
+        })
+        .take_until(async move {
+            tokio::select! {
+                _ = idle_auth.1.session_streams_closing() => {}
+                _ = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        if authorize_request(&idle_auth.0, &idle_auth.1).await.is_err() {
+                            break;
+                        }
+                    }
+                } => {}
+            }
+        })
+}
+
 async fn session_events(
     Path(id): Path<String>,
     headers: HeaderMap,
@@ -1708,11 +2200,13 @@ async fn session_events(
     });
     let stream = initial_stream.chain(broadcast_stream);
 
-    Ok(Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keep-alive"),
-    ))
+    Ok(
+        Sse::new(guard_session_stream(stream, headers, state)).keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        ),
+    )
 }
 
 async fn all_session_events(
@@ -1748,7 +2242,12 @@ async fn all_session_events(
                 _ => None,
             }
         });
-    Ok(Sse::new(initial_stream.chain(broadcast_stream)).keep_alive(
+    Ok(Sse::new(guard_session_stream(
+        initial_stream.chain(broadcast_stream),
+        headers,
+        state,
+    ))
+    .keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
@@ -1762,8 +2261,13 @@ async fn domain_session_state(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, ApiError> {
     authorize_request_status(&headers, &state).await?;
+    let ag_ui = uses_ag_ui(query.format.as_deref())?;
+    if crate::workspace_agent::session_management::is_deleted(&state, &id).await {
+        return Err((StatusCode::NOT_FOUND, "Session no longer exists".into()).into());
+    }
+    let limit = query.limit.clamp(1, 200);
     let mut snapshot = state
-        .domain_session_state(&id)
+        .domain_session_state_page(&id, Some((query.before_sequence, limit + 1)))
         .await
         .map_err(|message| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -1773,7 +2277,6 @@ async fn domain_session_state(
             status: StatusCode::NOT_FOUND,
             message: "session not found".to_string(),
         })?;
-    let limit = query.limit.clamp(1, 200);
     if let Some(before) = query.before_sequence {
         snapshot.turns.retain(|turn| turn.sequence < before);
     }
@@ -1783,15 +2286,49 @@ async fn domain_session_state(
         snapshot.turns.drain(0..keep_from);
     }
     let next_before_sequence = has_more.then(|| snapshot.turns[0].sequence);
-    Ok(Json(ApiResponse {
-        data: serde_json::json!({
-            "session": snapshot.session,
-            "turns": snapshot.turns,
-            "cursor": snapshot.cursor,
-            "has_more_turns": has_more,
-            "next_before_sequence": next_before_sequence,
+    let ag_ui_cursor = snapshot
+        .ag_ui_cursor
+        .as_ref()
+        .expect("persisted cursor")
+        .to_string();
+    let cursor = if ag_ui {
+        serde_json::json!(ag_ui_cursor)
+    } else {
+        serde_json::json!(snapshot.cursor)
+    };
+    let mut data = serde_json::json!({
+        "session": snapshot.session,
+        "turns": snapshot.turns,
+        "cursor": cursor,
+        "ag_ui_cursor": ag_ui_cursor,
+        "queued": snapshot.queued,
+        "has_more_turns": has_more,
+        "next_before_sequence": next_before_sequence,
+        "capabilities": {
+            "durable_commands": true,
+            "ag_ui_events_v1": true,
+            "durable_steer": snapshot.session.agent == AgentKind::Codex,
+            "durable_cancel": snapshot.session.agent == AgentKind::Codex,
+            "durable_approval": snapshot.session.agent == AgentKind::Codex,
+            "durable_answer": snapshot.session.agent == AgentKind::Codex,
+            "codex_fork": snapshot.session.agent == AgentKind::Codex,
+        },
+    });
+    if ag_ui {
+        data["format"] = serde_json::json!(crate::session_ag_ui::FORMAT);
+    }
+    Ok(Json(ApiResponse { data }))
+}
+
+fn uses_ag_ui(format: Option<&str>) -> Result<bool, ApiError> {
+    match format {
+        None => Ok(false),
+        Some(crate::session_ag_ui::FORMAT) => Ok(true),
+        Some(_) => Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: "unknown session event format".into(),
         }),
-    }))
+    }
 }
 
 async fn list_domain_sessions(
@@ -1820,7 +2357,35 @@ async fn list_domain_sessions(
     if let Some(profile_id) = profile_id {
         sessions.retain(|session| session.profile_id.as_deref() == Some(profile_id));
     }
-    Ok(Json(ApiResponse { data: sessions }))
+    let hidden = crate::workspace_agent::session_management::hidden_sessions(&state).await;
+    sessions.retain(|session| !hidden.contains(&session.id));
+    #[derive(serde::Serialize)]
+    struct ListedSession {
+        #[serde(flatten)]
+        session: crate::models::SessionSummary,
+        app_created: bool,
+    }
+    let created = state.app_created_sessions().map_err(|message| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message,
+    })?;
+    let data: Vec<_> = sessions
+        .into_iter()
+        .map(|session| {
+            let app_created = created.contains(&session.id)
+                || session
+                    .runtime_session_ref
+                    .as_ref()
+                    .is_some_and(|reference| reference != &session.id);
+            ListedSession {
+                session,
+                app_created,
+            }
+        })
+        .collect();
+    Ok(Json(
+        serde_json::json!({"data":data,"hidden_session_ids":hidden}),
+    ))
 }
 
 async fn list_codex_profiles(
@@ -1839,6 +2404,7 @@ async fn all_domain_session_events(
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     authorize_request_status(&headers, &state).await?;
     let receiver = state.subscribe_domain_events();
+    let legacy_receiver = state.subscribe_with_replay(None).receiver;
     let initial = stream::once(async {
         domain_sse_event(crate::session_domain::SessionDomainEvent {
             event_id: 0,
@@ -1870,11 +2436,39 @@ async fn all_domain_session_events(
         };
         domain_sse_event(event)
     });
-    Ok(Sse::new(initial.chain(live)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keep-alive"),
-    ))
+    let input_requests = BroadcastStream::new(legacy_receiver).filter_map(|item| async move {
+        let SessionEvent::PiExtensionUiRequested(event) = item.ok()?.event else {
+            return None;
+        };
+        if !event.request.needs_user_input() {
+            return None;
+        }
+        let payload = serde_json::json!({
+            "event_type": "session.input_requested",
+            "session_id": event.session_id,
+            "request_id": event.request.request_id,
+        });
+        Some(Ok(Event::default()
+            .event("session.input_requested")
+            .data(payload.to_string())))
+    });
+    let live = stream::select(live, input_requests);
+    let native_titles = stream::unfold(Arc::clone(&state), |state| async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Err(error) = state.poll_native_title_catalog().await {
+            eprintln!("native session titles sync failed: {error}");
+        }
+        Some((None::<Result<Event, Infallible>>, state))
+    })
+    .filter_map(|event| async move { event });
+    let events = stream::select(initial.chain(live), native_titles);
+    Ok(
+        Sse::new(guard_session_stream(events, headers, state)).keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        ),
+    )
 }
 
 async fn mark_domain_session_read(
@@ -1897,18 +2491,291 @@ async fn steer_domain_turn(
     Path((id, turn_id)): Path<(String, String)>,
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
-    Json(command): Json<SteerTurnCommand>,
-) -> Result<impl IntoResponse, ApiError> {
+    Json(request): Json<SteerTurnRequest>,
+) -> Result<impl IntoResponse, SessionCommandError> {
     authorize_request(&headers, &state).await?;
+    let legacy_root = uploads_dir();
+    let claims = UploadClaims {
+        uploader: read_client_id(&headers)?,
+        tokens: &request.upload_claims,
+        require_verified: !request.upload_claims.is_empty(),
+        legacy_root: &legacy_root,
+    };
     let result = state
-        .steer_domain_turn(&id, &turn_id, &command)
+        .steer_domain_turn_with_uploads(&id, &turn_id, &request.command, Some(&claims))
         .await
-        .map_err(domain_store_api_error)?
+        .map_err(SessionCommandError::from)?
         .ok_or_else(|| ApiError {
             status: StatusCode::NOT_IMPLEMENTED,
             message: "This runtime cannot accept input during an active turn".into(),
         })?;
     Ok((StatusCode::ACCEPTED, Json(ApiResponse { data: result })))
+}
+
+#[derive(Deserialize)]
+struct SteerTurnRequest {
+    #[serde(default)]
+    upload_claims: HashMap<String, String>,
+    #[serde(flatten)]
+    command: SteerTurnCommand,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+enum SessionCommandPayload {
+    Start(SessionCommandTurn),
+    Enqueue(SessionCommandTurn),
+    Steer(SessionCommandSteer),
+    Cancel {
+        turn_id: String,
+    },
+    Decide {
+        turn_id: String,
+        request_id: String,
+        choice: crate::models::ApprovalChoice,
+    },
+    Answer {
+        turn_id: String,
+        request_id: String,
+        response: PiExtensionUiResponseInput,
+    },
+    Withdraw {
+        queue_id: String,
+    },
+    RetryReply {
+        failed_turn_id: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct SessionCommandSteer {
+    turn_id: String,
+    #[serde(alias = "user_message_id")]
+    message_id: String,
+    content: String,
+    body_parts: Option<Vec<crate::session_domain::BodyPart>>,
+    #[serde(default)]
+    attachments: Vec<crate::session_domain::Attachment>,
+    system_prompt: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SessionCommandTurn {
+    turn_id: Option<String>,
+    #[serde(alias = "message_id")]
+    user_message_id: String,
+    content: String,
+    #[serde(default)]
+    body_parts: Option<Vec<crate::session_domain::BodyPart>>,
+    #[serde(default)]
+    attachments: Vec<crate::session_domain::Attachment>,
+    #[serde(default = "plain_session_input")]
+    input_mode: crate::models::InputMode,
+    system_prompt: Option<String>,
+    expected_session_version: Option<i64>,
+    provider_id: Option<String>,
+    reasoning_effort: Option<crate::models::ReasoningEffort>,
+    model: Option<String>,
+}
+
+fn plain_session_input() -> crate::models::InputMode {
+    crate::models::InputMode::Text
+}
+
+impl SessionCommandTurn {
+    fn into_command(self, command_id: String) -> CreateTurnCommand {
+        CreateTurnCommand {
+            turn_id: self.turn_id.unwrap_or_else(|| command_id.clone()),
+            command_id,
+            user_message_id: self.user_message_id,
+            content: self.content,
+            body_parts: self.body_parts,
+            attachments: self.attachments,
+            input_mode: self.input_mode,
+            system_prompt: self.system_prompt,
+            expected_session_version: self.expected_session_version,
+            provider_id: self.provider_id,
+            reasoning_effort: self.reasoning_effort,
+            model: self.model,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SessionCommandRequest {
+    command_id: String,
+    log_epoch: Option<String>,
+    #[serde(default)]
+    upload_claims: HashMap<String, String>,
+    #[serde(flatten)]
+    payload: SessionCommandPayload,
+}
+
+async fn submit_session_command(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SessionCommandRequest>,
+) -> Result<impl IntoResponse, SessionCommandError> {
+    authorize_request(&headers, &state).await?;
+    if let Some(epoch) = &request.log_epoch
+        && !state
+            .accepts_session_command_epoch(&id, &request.command_id, epoch)
+            .map_err(|message| ApiError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message,
+            })?
+    {
+        return Ok((StatusCode::PRECONDITION_FAILED, Json(serde_json::json!({
+            "code": "stale_log_epoch",
+            "message": "The project device restored its session database. Check the original task before sending again.",
+        }))).into_response());
+    }
+    let legacy_root = uploads_dir();
+    let claims = UploadClaims {
+        uploader: read_client_id(&headers)?,
+        tokens: &request.upload_claims,
+        require_verified: request.log_epoch.is_some() || !request.upload_claims.is_empty(),
+        legacy_root: &legacy_root,
+    };
+    let result = match request.payload {
+        SessionCommandPayload::Start(turn) => {
+            let command = turn.into_command(request.command_id);
+            let receipt = state
+                .accept_start_command(&id, &command, preferred_language(&headers), &claims)
+                .await?;
+            if let crate::session_domain::StartTurnResult::Turn(result) = &receipt
+                && result.created
+            {
+                state.dispatch_accepted_turn(Some(&result.turn.id)).await;
+            }
+            serde_json::to_value(receipt)
+        }
+        SessionCommandPayload::Enqueue(turn) => {
+            let command = turn.into_command(request.command_id);
+            let receipt = state
+                .enqueue_domain_turn(&id, &command, preferred_language(&headers), Some(&claims))
+                .await?;
+            serde_json::to_value(receipt)
+        }
+        SessionCommandPayload::Steer(input) => {
+            let command = SteerTurnCommand {
+                command_id: request.command_id,
+                user_message_id: input.message_id,
+                content: input.content,
+                body_parts: input.body_parts,
+                attachments: input.attachments,
+                system_prompt: input.system_prompt,
+            };
+            let receipt = state
+                .steer_domain_turn_with_uploads(&id, &input.turn_id, &command, Some(&claims))
+                .await?
+                .ok_or_else(|| ApiError {
+                    status: StatusCode::NOT_IMPLEMENTED,
+                    message: "This runtime cannot accept input during an active turn".into(),
+                })?;
+            let status = if receipt.created {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            return Ok((status, Json(ApiResponse { data: receipt })).into_response());
+        }
+        SessionCommandPayload::Cancel { turn_id } => {
+            let receipt = state
+                .request_domain_cancel(&id, &turn_id, &request.command_id)
+                .await?;
+            let status = if receipt.status == crate::session_domain::CancelStatus::Pending {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            return Ok((status, Json(ApiResponse { data: receipt })).into_response());
+        }
+        SessionCommandPayload::Decide {
+            turn_id,
+            request_id,
+            choice,
+        } => {
+            let (receipt, created) = state
+                .request_domain_approval(&id, &turn_id, &request_id, &request.command_id, choice)
+                .await?;
+            let status = if created {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            return Ok((status, Json(ApiResponse { data: receipt })).into_response());
+        }
+        SessionCommandPayload::Answer {
+            turn_id,
+            request_id,
+            response,
+        } => {
+            let (receipt, created) = state
+                .request_domain_answer(&id, &turn_id, &request_id, &request.command_id, response)
+                .await?;
+            let status = if created {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            return Ok((status, Json(ApiResponse { data: receipt })).into_response());
+        }
+        SessionCommandPayload::RetryReply { failed_turn_id } => {
+            let result = state
+                .retry_domain_reply(
+                    &id,
+                    &request.command_id,
+                    &failed_turn_id,
+                    preferred_language(&headers),
+                )
+                .await
+                .map_err(domain_store_api_error)?;
+            serde_json::to_value(result)
+        }
+        SessionCommandPayload::Withdraw { queue_id } => {
+            let receipt = state
+                .withdraw_domain_queue_item(&id, &request.command_id, &queue_id)
+                .map_err(domain_store_api_error)?;
+            if receipt.status == crate::session_domain::QueueCommandStatus::Claimed {
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "code": "queue_item_claimed",
+                        "error": "The task was already taken from the queue",
+                        "data": receipt,
+                    })),
+                )
+                    .into_response());
+            }
+            serde_json::to_value(receipt)
+        }
+    }
+    .map_err(|error| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: error.to_string(),
+    })?;
+    Ok((StatusCode::ACCEPTED, Json(ApiResponse { data: result })).into_response())
+}
+
+async fn domain_command_result(
+    Path((id, command_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_request(&headers, &state).await?;
+    let data = state
+        .domain_command_result(&id, &command_id)
+        .map_err(|message| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message,
+        })?
+        .ok_or_else(|| ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: "No recorded result for this command".into(),
+        })?;
+    Ok(Json(ApiResponse { data }))
 }
 
 async fn create_domain_turn(
@@ -1933,62 +2800,25 @@ pub(crate) async fn submit_domain_turn(
     command: CreateTurnCommand,
     headers: &HeaderMap,
 ) -> Result<crate::session_domain::CreateTurnResult, ApiError> {
+    accept_and_dispatch_turn(&state, &id, &command, headers, None)
+        .await
+        .map_err(domain_store_api_error)
+}
+
+async fn accept_and_dispatch_turn(
+    state: &Arc<AppState>,
+    id: &str,
+    command: &CreateTurnCommand,
+    headers: &HeaderMap,
+    claims: Option<&UploadClaims<'_>>,
+) -> Result<crate::session_domain::CreateTurnResult, DomainStoreError> {
     let approval_language = preferred_language(headers);
     let result = state
-        .create_domain_turn(&id, &command)
-        .await
-        .map_err(domain_store_api_error)?;
-
-    if !result.created {
-        return Ok(result);
+        .accept_domain_turn(id, command, approval_language, claims)
+        .await?;
+    if result.created {
+        state.dispatch_accepted_turn(Some(&result.turn.id)).await;
     }
-
-    let execution_state = Arc::clone(&state);
-    let execution_session_id = id.clone();
-    let execution_turn_id = result.turn.id.clone();
-    tokio::spawn(async move {
-        let mut provider_content = command.content;
-        for attachment in &command.attachments {
-            let label = if attachment.file_name.trim().is_empty() {
-                "attachment"
-            } else {
-                attachment.file_name.trim()
-            };
-            let reference =
-                if attachment.kind == "image" || attachment.content_type.starts_with("image/") {
-                    format!("![{label}]({})", attachment.url)
-                } else {
-                    format!("[{label}]({})", attachment.url)
-                };
-            if !provider_content.is_empty() {
-                provider_content.push_str("\n\n");
-            }
-            provider_content.push_str(&reference);
-        }
-        let input = SendMessageInput {
-            content: provider_content,
-            input_mode: command.input_mode,
-            system_prompt: command.system_prompt,
-            client_message_id: Some(command.user_message_id),
-            provider_id: command.provider_id,
-            reasoning_effort: command.reasoning_effort,
-            model: command.model,
-        };
-        if let Err(error) = execution_state
-            .send_domain_message_with_approval_language(
-                &execution_session_id,
-                &execution_turn_id,
-                input,
-                approval_language,
-            )
-            .await
-        {
-            execution_state
-                .fail_domain_turn(&execution_session_id, &execution_turn_id, error)
-                .await;
-        }
-    });
-
     Ok(result)
 }
 
@@ -2009,34 +2839,61 @@ async fn domain_session_events(
     Query(query): Query<DomainEventQuery>,
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     authorize_request_status(&headers, &state).await?;
+    let ag_ui = uses_ag_ui(query.format.as_deref())?;
+    let after = query.after.as_deref().or_else(|| {
+        headers
+            .get("last-event-id")
+            .and_then(|value| value.to_str().ok())
+    });
     let receiver = state.subscribe_domain_events();
-    let snapshot = state
-        .domain_session_state(&id)
-        .await
-        .map_err(|message| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message,
-        })?;
-    let Some(snapshot) = snapshot else {
-        return Err(ApiError {
-            status: StatusCode::NOT_FOUND,
-            message: "session not found".to_string(),
-        });
+    let storage_error = |message| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message,
     };
+    let (agent, high_watermark, ag_ui_cursor) =
+        if let Some(position) = state.domain_event_position(&id).map_err(storage_error)? {
+            position
+        } else {
+            let snapshot = state
+                .domain_session_state(&id)
+                .await
+                .map_err(storage_error)?
+                .ok_or_else(|| ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    message: "session not found".to_string(),
+                })?;
+            (
+                snapshot.session.agent,
+                snapshot.cursor,
+                snapshot.ag_ui_cursor.expect("persisted cursor"),
+            )
+        };
+
+    if ag_ui {
+        let cursor = match after {
+            Some(value) => value.parse().map_err(|_| invalid_event_cursor())?,
+            None => ag_ui_cursor,
+        };
+        return ag_ui_session_events(id, cursor, receiver, agent, headers, state);
+    }
+    let after = after
+        .map(str::parse::<i64>)
+        .transpose()
+        .map_err(|_| invalid_event_cursor())?
+        .unwrap_or_default();
 
     // Subscribe before reading the durable backlog. Events emitted in between are
     // present in both streams and are removed by the high-watermark filter.
-    let high_watermark = snapshot.cursor;
-    if query.after > high_watermark {
+    if after > high_watermark {
         return Err(ApiError {
             status: StatusCode::CONFLICT,
             message: "event cursor is ahead of the session; reload session state".to_string(),
         });
     }
     let mut backlog = Vec::new();
-    let mut cursor = query.after.max(0);
+    let mut cursor = after.max(0);
     while cursor < high_watermark {
         let page = state
             .domain_events_after(&id, cursor, 10_000)
@@ -2099,23 +2956,114 @@ async fn domain_session_events(
     // An independent CLI/SDK appends to the native transcript without emitting
     // bridge events. Check it while this session is open; dropping the stream
     // also drops the timer, so no detached watcher survives a client disconnect.
-    let sync_native = matches!(snapshot.session.agent, AgentKind::Codex | AgentKind::Pi);
     let native_updates = stream::unfold((Arc::clone(&state), id), move |(state, id)| async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if sync_native && let Err(error) = state.domain_session_state(&id).await {
+        if let Err(error) = state.poll_native_session(&id, agent).await {
             eprintln!("native session sync failed for {id}: {error}");
         }
         Some((None::<Result<Event, Infallible>>, (state, id)))
     })
     .filter_map(|event| async move { event });
 
-    Ok(
-        Sse::new(stream::select(initial.chain(live), native_updates)).keep_alive(
+    Ok(Sse::new(guard_session_stream(
+        stream::select(initial.chain(live), native_updates),
+        headers,
+        state,
+    ))
+    .keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    )
+    .into_response())
+}
+
+fn invalid_event_cursor() -> ApiError {
+    ApiError {
+        status: StatusCode::BAD_REQUEST,
+        message: "invalid event cursor".into(),
+    }
+}
+
+fn ag_ui_session_events(
+    session_id: String,
+    cursor: crate::session_ag_ui::Cursor,
+    receiver: tokio::sync::broadcast::Receiver<crate::session_domain::SessionDomainEvent>,
+    agent: AgentKind,
+    headers: HeaderMap,
+    state: Arc<AppState>,
+) -> Result<axum::response::Response, ApiError> {
+    use crate::session_ag_ui::ReplayError;
+    let initial = state
+        .ag_ui_frames_after(&session_id, &cursor)
+        .map_err(|error| {
+            let (status, message) = match error {
+                ReplayError::Expired => (
+                    StatusCode::GONE,
+                    "event history expired; reload session state".into(),
+                ),
+                ReplayError::Ahead => (
+                    StatusCode::CONFLICT,
+                    "event cursor is ahead of the session; reload session state".into(),
+                ),
+                ReplayError::Storage(error) => (StatusCode::INTERNAL_SERVER_ERROR, error),
+            };
+            ApiError { status, message }
+        })?;
+    let stream_state = Arc::clone(&state);
+    let mut native_poll = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
+    native_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let events = stream::unfold(
+        (cursor, VecDeque::from(initial), receiver, native_poll),
+        move |(mut cursor, mut frames, mut receiver, mut native_poll)| {
+            let state = Arc::clone(&stream_state);
+            let session_id = session_id.clone();
+            async move {
+                loop {
+                    if let Some(frame) = frames.pop_front() {
+                        cursor.sequence = frame.sequence;
+                        let event = Event::default().id(cursor.to_string()).data(frame.json);
+                        return Some((
+                            Ok::<_, Infallible>(event),
+                            (cursor, frames, receiver, native_poll),
+                        ));
+                    }
+                    match state.ag_ui_frames_after(&session_id, &cursor) {
+                        Ok(page) if !page.is_empty() => {
+                            frames = page.into();
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(_) => return None,
+                    }
+                    tokio::select! {
+                        notice = receiver.recv() => {
+                            match notice {
+                                Ok(event) if event.session_id != session_id => continue,
+                                Ok(_) => {},
+                                Err(_) => return None,
+                            }
+                        }
+                        _ = native_poll.tick() => {
+                            if let Err(error) = state.poll_native_session(&session_id, agent).await {
+                                eprintln!("native session sync failed for {session_id}: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    );
+    Ok(Sse::new(guard_session_stream(events, headers, state))
+        .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(15))
                 .text("keep-alive"),
-        ),
-    )
+        )
+        .into_response())
 }
 
 fn hydrate_domain_sse_event(
@@ -2191,10 +3139,70 @@ fn domain_store_api_error(error: DomainStoreError) -> ApiError {
             status: StatusCode::CONFLICT,
             message,
         },
+        DomainStoreError::TerminalBusy => ApiError {
+            status: StatusCode::CONFLICT,
+            message: TERMINAL_BUSY_MESSAGE.into(),
+        },
+        DomainStoreError::AttachmentsUnavailable(_) => ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: ATTACHMENTS_UNAVAILABLE.into(),
+        },
         DomainStoreError::Storage(message) => ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message,
         },
+    }
+}
+
+const TERMINAL_BUSY_MESSAGE: &str =
+    "This session is open in the terminal. Wait for it to close or fork the session.";
+const ATTACHMENTS_UNAVAILABLE: &str = "Some attachments are no longer available";
+
+#[derive(Debug)]
+enum SessionCommandError {
+    Api(ApiError),
+    TerminalBusy,
+    AttachmentsUnavailable(Vec<String>),
+}
+
+impl From<ApiError> for SessionCommandError {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+impl From<DomainStoreError> for SessionCommandError {
+    fn from(error: DomainStoreError) -> Self {
+        match error {
+            DomainStoreError::AttachmentsUnavailable(ids) => Self::AttachmentsUnavailable(ids),
+            DomainStoreError::TerminalBusy => Self::TerminalBusy,
+            error => Self::Api(domain_store_api_error(error)),
+        }
+    }
+}
+
+impl IntoResponse for SessionCommandError {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            Self::Api(error) => error.into_response(),
+            Self::TerminalBusy => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "code": "terminal_busy",
+                    "error": TERMINAL_BUSY_MESSAGE,
+                })),
+            )
+                .into_response(),
+            Self::AttachmentsUnavailable(ids) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "code": "attachments_unavailable",
+                    "error": ATTACHMENTS_UNAVAILABLE,
+                    "attachment_ids": ids,
+                })),
+            )
+                .into_response(),
+        }
     }
 }
 
@@ -2236,7 +3244,12 @@ async fn request_client_auth(
         .request_client_auth(input)
         .await
         .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-    Ok((StatusCode::CREATED, Json(ApiResponse { data: record })))
+    Ok((
+        StatusCode::CREATED,
+        Json(ApiResponse {
+            data: record.with_deadline(),
+        }),
+    ))
 }
 
 async fn get_client_auth_request(
@@ -2250,7 +3263,25 @@ async fn get_client_auth_request(
             status: StatusCode::NOT_FOUND,
             message: "auth request not found".to_string(),
         })?;
-    Ok(Json(ApiResponse { data: record }))
+    Ok(Json(ApiResponse {
+        data: record.with_deadline(),
+    }))
+}
+
+async fn withdraw_client_auth_request(
+    Path(request_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let record = state
+        .withdraw_client_auth_request(&request_id)
+        .await
+        .map_err(|_| ApiError {
+            status: StatusCode::CONFLICT,
+            message: "Could not withdraw the request. Refresh to check its status.".into(),
+        })?;
+    Ok(Json(ApiResponse {
+        data: record.with_deadline(),
+    }))
 }
 
 pub(crate) async fn authorize_request(
@@ -2258,6 +3289,14 @@ pub(crate) async fn authorize_request(
     state: &AppState,
 ) -> Result<(), ApiError> {
     let client_id = read_client_id(headers)?;
+    if headers.contains_key("x-omni-local-verified")
+        && bearer_token(headers).is_some_and(|key| {
+            state.desktop_access_hash.as_deref()
+                == Some(omni_relay_connector::util::hash(key).as_str())
+        })
+    {
+        return Ok(());
+    }
     let runtime_allowed = state.is_runtime_client_id_allowed(client_id).await;
     if !runtime_allowed {
         return Err(ApiError {
@@ -2430,6 +3469,17 @@ async fn resolve_authorized_file_path(
         "relative path requires project_id or session_id".to_string(),
     )
         .into())
+}
+
+async fn resolve_public_file_path(
+    state: &AppState,
+    query: &FileQuery,
+) -> Result<PathBuf, ApiError> {
+    let path = resolve_authorized_file_path(state, query).await?;
+    if session_uploads::contains_path(state.session_upload_root(), &path) {
+        return Err((StatusCode::NOT_FOUND, "File not found".into()).into());
+    }
+    Ok(path)
 }
 
 async fn resolve_completion_root(
@@ -2903,9 +3953,14 @@ mod tests {
     }
 
     async fn authorized_headers(state: &Arc<AppState>) -> HeaderMap {
+        authorized_device(state, "test-client").await.0
+    }
+
+    async fn authorized_device(state: &Arc<AppState>, client_id: &str) -> (HeaderMap, String) {
         let record = state
             .request_client_auth(ClientAuthRequestInput {
-                client_id: "test-client".to_string(),
+                device_kind: None,
+                client_id: client_id.to_owned(),
                 device_name: Some("API tests".to_string()),
             })
             .await
@@ -2921,12 +3976,179 @@ mod tests {
                 .unwrap_or_default()
         };
         let mut headers = HeaderMap::new();
-        headers.insert("x-omni-code-client-id", "test-client".parse().unwrap());
+        headers.insert("x-omni-code-client-id", client_id.parse().unwrap());
         headers.insert(
             header::AUTHORIZATION,
             format!("Bearer {token}").parse().unwrap(),
         );
-        headers
+        (headers, record.request_id)
+    }
+
+    #[tokio::test]
+    async fn scoped_upload_requires_a_claim_until_its_session_accepts_the_message() {
+        use reqwest::multipart::{Form, Part};
+        use serde_json::json;
+
+        let settings = test_path("scoped-upload-settings");
+        let runtime = test_path("scoped-upload-runtime");
+        let metadata = test_path("scoped-upload-metadata");
+        let auth_path = test_path("scoped-upload-auth");
+        let mut state = AppState::new_with_paths(settings, runtime, metadata.clone()).await;
+        state.set_client_auth_path_for_test(auth_path.clone()).await;
+        let state = Arc::new(state);
+        let (owner, _) = authorized_device(&state, "upload-owner").await;
+        let (reader, reader_request) = authorized_device(&state, "upload-reader").await;
+        let first = create_api_test_session(&state, "upload-first").await;
+        let second = create_api_test_session(&state, "upload-second").await;
+        let app = super::router().with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let upload = |session: String| {
+            client
+                .post(format!("{url}/uploads"))
+                .headers(owner.clone())
+                .multipart(
+                    Form::new()
+                        .part(
+                            "file",
+                            Part::bytes(b"hello".to_vec()).file_name("notes.txt"),
+                        )
+                        .text("session_id", session),
+                )
+                .send()
+        };
+        assert_eq!(
+            upload("missing".into()).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let uploaded = upload(first.clone()).await.unwrap();
+        assert_eq!(uploaded.status(), StatusCode::CREATED);
+        let upload_json = uploaded.json::<Value>().await.unwrap()["data"].clone();
+        assert!(upload_json.get("local_path").is_none());
+        let id = upload_json["id"].as_str().unwrap();
+        let claim = upload_json["upload_claim"].as_str().unwrap();
+        let resource = format!("{url}/uploads/{id}");
+        let download = |headers: HeaderMap| client.get(&resource).headers(headers);
+        assert_eq!(
+            download(HeaderMap::new()).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            download(owner.clone()).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            download(reader.clone())
+                .header(crate::session_uploads::CLAIM_HEADER, claim)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            download(owner.clone())
+                .header(crate::session_uploads::CLAIM_HEADER, claim)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"hello"
+        );
+        for route in ["files", "files/info"] {
+            assert_eq!(
+                client
+                    .get(format!("{url}/{route}"))
+                    .headers(reader.clone())
+                    .query(&[("path", state.session_upload_root().join(id))])
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let command = json!({
+            "command_id": "upload-command", "type": "enqueue",
+            "upload_claims": { (id): claim },
+            "payload": {
+                "message_id": "upload-message", "content": "[File1]",
+                "body_parts": [{"type":"attachment","attachment_id":"local-file"}],
+                "attachments": [{
+                    "id": id, "attachment_id":"local-file", "label":"File1",
+                    "kind": "file", "file_name": "override.txt", "content_type": "text/plain",
+                    "size_bytes": 100, "url": "/tmp/untrusted"
+                }]
+            }
+        });
+        let submit = |session: &str, headers: HeaderMap, body: Value| {
+            client
+                .post(format!("{url}/v2/sessions/{session}/commands"))
+                .headers(headers)
+                .json(&body)
+                .send()
+        };
+        for (session, headers) in [(&second, owner.clone()), (&first, reader.clone())] {
+            let response = submit(session, headers, command.clone()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let error = response.json::<Value>().await.unwrap();
+            assert_eq!(error["code"], "attachments_unavailable");
+            assert_eq!(error["attachment_ids"], json!(["local-file"]));
+        }
+        let mut stale = command.clone();
+        stale["payload"]["expected_session_version"] = json!(-1);
+        assert_eq!(
+            submit(&first, owner.clone(), stale).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            download(reader.clone()).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let accepted = submit(&first, owner, command.clone()).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        let receipt = accepted.json::<Value>().await.unwrap()["data"].clone();
+        assert_eq!(
+            receipt["queued_turn"]["attachments"][0]["file_name"],
+            "notes.txt"
+        );
+        assert_eq!(receipt["queued_turn"]["attachments"][0]["size_bytes"], 5);
+        assert_eq!(
+            receipt["queued_turn"]["attachments"][0]["url"],
+            format!("/uploads/{id}")
+        );
+        assert!(!receipt.to_string().contains(claim));
+        let bound = download(reader.clone()).send().await.unwrap();
+        assert_eq!(bound.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(bound.bytes().await.unwrap().as_ref(), b"hello");
+        fs::remove_file(state.session_upload_root().join(id)).unwrap();
+        let mut replay = command;
+        replay.as_object_mut().unwrap().remove("upload_claims");
+        let replay = submit(&first, reader.clone(), replay).await.unwrap();
+        assert!(replay.status().is_success());
+        assert_eq!(
+            replay.json::<Value>().await.unwrap()["data"]["queued_turn"],
+            receipt["queued_turn"]
+        );
+        crate::client_auth_store::ClientAuthStore::load_from_path(auth_path)
+            .await
+            .change_grant(
+                &reader_request,
+                crate::client_auth_store::GrantAction::Disable,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            download(reader).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        server.abort();
+        fs::remove_dir_all(state.session_upload_root()).unwrap();
     }
 
     async fn response_json(response: axum::response::Response) -> Value {
@@ -2937,11 +4159,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_desktop_access_requires_private_key_and_socket_peer() {
+        use axum::http::StatusCode;
+        use omni_relay_connector::util;
+        let key = format!("local-v1.{}", util::secret());
+        let mut state = test_state("local-desktop").await;
+        Arc::get_mut(&mut state).unwrap().desktop_access_hash = Some(util::hash(&key));
+        let app = crate::router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/workspace-agent", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        let client = reqwest::Client::new();
+        let request = || {
+            client
+                .get(&url)
+                .header("x-omni-code-client-id", "desktop-fixture")
+        };
+        assert_eq!(
+            request().bearer_auth(&key).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(
+            !request()
+                .header("x-omni-local-verified", "1")
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert_eq!(
+            request()
+                .bearer_auth("local-v1.invalid")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn health_exposes_version_without_requiring_authorization() {
         let response = response_json(super::health().await.into_response()).await;
         assert_eq!(response["service"], "omni-code-bridge");
         assert_eq!(response["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(response["ok"], true);
+        assert_eq!(response["min_client_protocol"], super::MIN_CLIENT_PROTOCOL);
+        assert_eq!(response["max_client_protocol"], super::MAX_CLIENT_PROTOCOL);
+    }
+
+    #[tokio::test]
+    async fn computer_name_requires_bridge_authorization() {
+        let mut state = test_state("connection-info").await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .set_client_auth_path_for_test(test_path("connection-info-auth"))
+            .await;
+        let rejected = super::connection_info(HeaderMap::new(), State(state.clone()))
+            .await
+            .err()
+            .expect("unauthenticated requests must fail")
+            .into_response();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+
+        let headers = authorized_headers(&state).await;
+        let response = super::connection_info(headers, State(state))
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = response_json(response).await;
+        assert!(body.get("computer_name").is_some());
+    }
+
+    #[tokio::test]
+    async fn incompatible_protocol_allows_reads_and_stops_writes_before_handlers() {
+        use axum::{Router, http::StatusCode, middleware, routing::get};
+        let app = Router::new()
+            .route(
+                "/settings",
+                get(|| async { StatusCode::OK }).post(|| async { StatusCode::CREATED }),
+            )
+            .layer(middleware::from_fn(super::enforce_client_protocol));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/settings", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let header = super::CLIENT_PROTOCOL_HEADER;
+        let unsupported = super::MAX_CLIENT_PROTOCOL.saturating_add(1).to_string();
+
+        let read = client
+            .get(&url)
+            .header(header, &unsupported)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+        let write = client
+            .post(&url)
+            .header(header, &unsupported)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write.status(), StatusCode::UPGRADE_REQUIRED);
+        let body: Value = write.json().await.unwrap();
+        assert_eq!(body["error"], "incompatible_client_protocol");
+        let compatible = client
+            .post(&url)
+            .header(header, super::MIN_CLIENT_PROTOCOL.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(compatible.status(), StatusCode::CREATED);
+        assert_eq!(
+            client.post(&url).send().await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -3158,6 +4502,7 @@ mod tests {
         );
 
         let command = CreateTurnCommand {
+            body_parts: None,
             command_id: uuid::Uuid::new_v4().to_string(),
             turn_id: uuid::Uuid::new_v4().to_string(),
             user_message_id: uuid::Uuid::new_v4().to_string(),
@@ -3186,6 +4531,7 @@ mod tests {
             Query(super::DomainStateQuery {
                 limit: 50,
                 before_sequence: None,
+                format: None,
             }),
             headers.clone(),
             State(Arc::clone(&state)),
@@ -3238,6 +4584,7 @@ mod tests {
         let session_id = create_api_test_session(&state, "recovery").await;
         let headers = authorized_headers(&state).await;
         let command = CreateTurnCommand {
+            body_parts: None,
             command_id: uuid::Uuid::new_v4().to_string(),
             turn_id: uuid::Uuid::new_v4().to_string(),
             user_message_id: uuid::Uuid::new_v4().to_string(),
@@ -3255,6 +4602,7 @@ mod tests {
             .await
             .unwrap();
         let continuation = CreateTurnCommand {
+            body_parts: None,
             command_id: uuid::Uuid::new_v4().to_string(),
             turn_id: uuid::Uuid::new_v4().to_string(),
             user_message_id: uuid::Uuid::new_v4().to_string(),
@@ -3295,11 +4643,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_command_can_be_read_and_withdrawn_through_session_api() {
+        use axum::extract::Path;
+        use serde_json::json;
+
+        let metadata = test_path("queue-api-metadata");
+        let state = Arc::new(
+            AppState::new_with_paths(
+                test_path("queue-api-settings"),
+                test_path("queue-api-runtime"),
+                metadata.clone(),
+            )
+            .await,
+        );
+        let session_id = create_api_test_session(&state, "queue-api").await;
+        let headers = authorized_headers(&state).await;
+        let submit = |command: Value| {
+            super::submit_session_command(
+                Path(session_id.clone()),
+                headers.clone(),
+                State(Arc::clone(&state)),
+                Json(serde_json::from_value(command).unwrap()),
+            )
+        };
+        let request = json!({
+            "type": "enqueue",
+            "command_id": "queued-command",
+            "payload": {"message_id":"message-next", "content":"Check snapshots"}
+        });
+        let queued = response_json(submit(request.clone()).await.unwrap().into_response()).await;
+        let repeated = response_json(submit(request).await.unwrap().into_response()).await;
+        assert_eq!(queued, repeated);
+        assert_eq!(queued["data"]["queued_turn"]["message_id"], "message-next");
+        let snapshot = state
+            .domain_session_state(&session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.queued.len(), 1);
+        assert!(snapshot.turns.is_empty());
+
+        let request = json!({
+            "type":"withdraw",
+            "command_id":"withdraw-command",
+            "payload":{"queue_id":"queued-command"}
+        });
+        let response = response_json(submit(request).await.unwrap().into_response()).await;
+        assert_eq!(response["data"]["status"], "withdrawn");
+        let saved = super::domain_command_result(
+            Path((session_id.clone(), "withdraw-command".into())),
+            headers.clone(),
+            State(Arc::clone(&state)),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        assert_eq!(response_json(saved).await, response);
+        assert!(
+            state
+                .domain_session_state(&session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .queued
+                .is_empty()
+        );
+
+        let queue_request = json!({
+            "type": "enqueue", "command_id": "second-queue",
+            "payload": {"message_id":"second-message", "content":"Handle another task"},
+        });
+        assert_eq!(
+            submit(queue_request)
+                .await
+                .unwrap()
+                .into_response()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        // A dispatcher connection wins the race before the client can withdraw.
+        let dispatcher = crate::session_domain_store::SessionDomainStore::open(
+            &metadata.with_extension("json.v2.sqlite3"),
+        )
+        .unwrap();
+        assert!(dispatcher.promote_next_queued_turn().unwrap());
+        let late = json!({
+            "type": "withdraw", "command_id": "late-withdraw",
+            "payload": {"queue_id":"second-queue"},
+        });
+        let rejected = submit(late.clone()).await.unwrap().into_response();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        let rejected = response_json(rejected).await;
+        assert_eq!(rejected["code"], "queue_item_claimed");
+        assert_eq!(rejected["data"]["current_turn"]["id"], "second-queue");
+        let replay = submit(late).await.unwrap().into_response();
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+        assert_eq!(response_json(replay).await, rejected);
+        let receipt = super::domain_command_result(
+            Path((session_id.clone(), "late-withdraw".into())),
+            headers,
+            State(Arc::clone(&state)),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        assert_eq!(response_json(receipt).await["data"], rejected["data"]);
+    }
+
+    #[tokio::test]
     async fn domain_turn_handler_rejects_second_active_turn() {
         let state = test_state("domain-active-turn-conflict").await;
         let session_id = create_api_test_session(&state, "active-conflict").await;
         let headers = authorized_headers(&state).await;
         let command = |suffix: &str| CreateTurnCommand {
+            body_parts: None,
             command_id: format!("command-{suffix}"),
             turn_id: format!("turn-{suffix}"),
             user_message_id: format!("user-{suffix}"),
@@ -3401,7 +4858,7 @@ mod tests {
         assert!(
             sessions
                 .iter()
-                .any(|session| session["id"] == first_session)
+                .any(|session| session["id"] == first_session && session["app_created"] == true)
         );
         assert!(
             !sessions
@@ -3480,6 +4937,8 @@ mod tests {
         let headers = authorized_headers(&state).await;
         let attachments = vec![
             Attachment {
+                attachment_id: None,
+                label: None,
                 id: "image-1".to_string(),
                 kind: "image".to_string(),
                 file_name: "screen.png".to_string(),
@@ -3489,6 +4948,8 @@ mod tests {
                 provider_reference: None,
             },
             Attachment {
+                attachment_id: None,
+                label: None,
                 id: "file-1".to_string(),
                 kind: "file".to_string(),
                 file_name: "notes.txt".to_string(),
@@ -3499,6 +4960,7 @@ mod tests {
             },
         ];
         let command = CreateTurnCommand {
+            body_parts: None,
             command_id: uuid::Uuid::new_v4().to_string(),
             turn_id: uuid::Uuid::new_v4().to_string(),
             user_message_id: uuid::Uuid::new_v4().to_string(),
@@ -3593,6 +5055,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_direct_grant_ends_idle_and_buffered_session_streams() {
+        use crate::client_auth_store::{ClientAuthStore, GrantAction};
+        use futures_util::StreamExt;
+        let path = test_path("stream-revocation");
+        let mut state = test_state("stream-revocation").await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .set_client_auth_path_for_test(path.clone())
+            .await;
+        let headers = authorized_headers(&state).await;
+        let owner = ClientAuthStore::load_from_path(path.clone()).await;
+        let request = owner.list().await.unwrap().pop().unwrap();
+        let mut idle = all_session_events(headers.clone(), State(state.clone()))
+            .await
+            .unwrap()
+            .into_response()
+            .into_body()
+            .into_data_stream();
+        assert!(idle.next().await.unwrap().is_ok());
+        let mut buffered = all_session_events(headers, State(state))
+            .await
+            .unwrap()
+            .into_response()
+            .into_body()
+            .into_data_stream();
+        owner
+            .change_grant(&request.request_id, GrantAction::Disable)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), buffered.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(4), idle.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tokio::fs::remove_file(path.with_extension("lock"))
+            .await
+            .unwrap();
+        tokio::fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cancel_handler_rejects_unknown_session() {
         let state = test_state("cancel-missing-session").await;
         let headers = authorized_headers(&state).await;
@@ -3644,11 +5154,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_handler_finishes_cleanup_after_client_disconnects() {
+        let state = test_state("cancel-disconnect").await;
+        let id = create_api_test_session(&state, "disconnect").await;
+        let headers = authorized_headers(&state).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let provider = tokio::spawn(std::future::pending::<()>());
+        state.set_cancel_sender(&id, sender).await;
+        state
+            .set_turn_abort(&id, Some(provider.abort_handle()))
+            .await;
+
+        let request = tokio::spawn(cancel_session_reply(
+            axum::extract::Path(id),
+            headers,
+            State(state),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("cancel was not delivered")
+            .expect("cancel sender closed");
+        request.abort();
+        let _ = request.await;
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), provider)
+            .await
+            .expect("provider remained alive after the grace period");
+        assert!(result.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn cancel_handler_interrupts_active_v2_turn() {
         let state = test_state("cancel-active-domain-turn").await;
         let session_id = create_api_test_session(&state, "cancel-active").await;
         let headers = authorized_headers(&state).await;
         let command = CreateTurnCommand {
+            body_parts: None,
             command_id: uuid::Uuid::new_v4().to_string(),
             turn_id: uuid::Uuid::new_v4().to_string(),
             user_message_id: uuid::Uuid::new_v4().to_string(),
@@ -3882,6 +5423,7 @@ mod tests {
             Query(super::DomainStateQuery {
                 limit: 50,
                 before_sequence: None,
+                format: None,
             }),
             headers.clone(),
             State(Arc::clone(&restored)),
@@ -3919,13 +5461,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ag_ui_sse_negotiates_replays_and_reports_invalid_positions() {
+        use futures_util::StreamExt;
+        use std::time::Duration;
+
+        let state = test_state("ag-ui-sse").await;
+        let id = create_api_test_session(&state, "ag-ui-sse").await;
+        let headers = authorized_headers(&state).await;
+        let snapshot = super::domain_session_state(
+            axum::extract::Path(id.clone()),
+            Query(super::DomainStateQuery {
+                limit: 50,
+                before_sequence: None,
+                format: Some("ag-ui-v1".into()),
+            }),
+            headers.clone(),
+            State(Arc::clone(&state)),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        let snapshot = response_json(snapshot).await;
+        let cursor: crate::session_ag_ui::Cursor = snapshot["data"]["cursor"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(snapshot["data"]["format"], "ag-ui-v1");
+        assert_eq!(snapshot["data"]["capabilities"]["durable_commands"], true);
+        assert_eq!(snapshot["data"]["capabilities"]["ag_ui_events_v1"], true);
+
+        let open = |after: Option<String>, headers| {
+            super::domain_session_events(
+                axum::extract::Path(id.clone()),
+                Query(super::DomainEventQuery {
+                    after,
+                    format: Some("ag-ui-v1".into()),
+                }),
+                headers,
+                State(Arc::clone(&state)),
+            )
+        };
+        let ahead = open(
+            Some(format!("{}.{}", cursor.epoch, cursor.sequence + 10)),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(ahead.err().unwrap().status, StatusCode::CONFLICT);
+        let expired = open(
+            Some("ffffffffffffffffffffffffffffffff.0".into()),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(expired.err().unwrap().status, StatusCode::GONE);
+        let malformed = open(Some("17".into()), headers.clone()).await;
+        assert_eq!(malformed.err().unwrap().status, StatusCode::BAD_REQUEST);
+
+        let mut stream_headers = headers.clone();
+        stream_headers.insert("last-event-id", cursor.to_string().parse().unwrap());
+        let response = open(None, stream_headers).await.unwrap().into_response();
+        let mut stream = response.into_body().into_data_stream();
+        let command = serde_json::from_value(serde_json::json!({
+            "command_id":"ag-command", "turn_id":"ag-turn", "user_message_id":"ag-user",
+            "content":"请检查登录", "input_mode":"text",
+        }))
+        .unwrap();
+        state.create_domain_turn(&id, &command).await.unwrap();
+        let stale = super::submit_session_command(
+            axum::extract::Path(id.clone()),
+            headers.clone(),
+            State(Arc::clone(&state)),
+            Json(serde_json::from_value(serde_json::json!({
+                "command_id": "old-unknown", "type": "enqueue", "log_epoch": "ffffffffffffffffffffffffffffffff",
+                "payload": {"message_id":"uncertain-message", "content":"do not dispatch twice"},
+            })).unwrap()),
+        ).await.unwrap().into_response();
+        assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(response_json(stale).await["code"], "stale_log_epoch");
+        assert!(
+            state
+                .domain_command_result(&id, "old-unknown")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .domain_session_state(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .queued
+                .is_empty()
+        );
+        let read = |chunk: axum::body::Bytes| {
+            let text = String::from_utf8(chunk.to_vec()).unwrap();
+            let id = text
+                .lines()
+                .find_map(|line| line.strip_prefix("id: "))
+                .unwrap()
+                .to_owned();
+            let data = text
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            (id, serde_json::from_str::<Value>(data).unwrap())
+        };
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first = read(first);
+        assert_eq!(first.0, format!("{}.{}", cursor.epoch, cursor.sequence + 1));
+        assert_eq!(
+            first.1["value"]["turn"]["user_message"]["content"],
+            "请检查登录"
+        );
+        assert_eq!(first.1["value"]["commandId"], "ag-command");
+        assert_eq!(first.1["type"], "CUSTOM");
+
+        let mut replay_headers = headers;
+        replay_headers.insert(
+            "last-event-id",
+            "ffffffffffffffffffffffffffffffff.0".parse().unwrap(),
+        );
+        let replay = open(Some(cursor.to_string()), replay_headers)
+            .await
+            .unwrap()
+            .into_response();
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            replay.into_body().into_data_stream().next(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(read(second), first);
+    }
+
+    #[tokio::test]
     async fn domain_session_event_handler_rejects_future_cursor() {
         let state = test_state("domain-events-future-cursor").await;
         let session_id = create_api_test_session(&state, "future-cursor").await;
         let headers = authorized_headers(&state).await;
         let result = domain_session_events(
             axum::extract::Path(session_id),
-            Query(super::DomainEventQuery { after: i64::MAX }),
+            Query(super::DomainEventQuery {
+                after: Some(i64::MAX.to_string()),
+                format: None,
+            }),
             headers,
             State(state),
         )
@@ -3943,6 +5628,7 @@ mod tests {
         let state = test_state("domain-events-ordered-replay").await;
         let session_id = create_api_test_session(&state, "ordered-replay").await;
         let command = CreateTurnCommand {
+            body_parts: None,
             command_id: "ordered-command".to_string(),
             turn_id: "ordered-turn".to_string(),
             user_message_id: "ordered-user".to_string(),
@@ -3962,7 +5648,10 @@ mod tests {
         let headers = authorized_headers(&state).await;
         let response = domain_session_events(
             axum::extract::Path(session_id),
-            Query(super::DomainEventQuery { after: 0 }),
+            Query(super::DomainEventQuery {
+                after: Some("0".into()),
+                format: None,
+            }),
             headers,
             State(state),
         )
@@ -4005,7 +5694,10 @@ mod tests {
         let headers = authorized_headers(&state).await;
         let response = domain_session_events(
             axum::extract::Path(session_id.clone()),
-            Query(super::DomainEventQuery { after: cursor }),
+            Query(super::DomainEventQuery {
+                after: Some(cursor.to_string()),
+                format: None,
+            }),
             headers,
             State(Arc::clone(&state)),
         )
@@ -4017,6 +5709,7 @@ mod tests {
             .create_domain_turn(
                 &session_id,
                 &CreateTurnCommand {
+                    body_parts: None,
                     command_id: "live-boundary-command".to_string(),
                     turn_id: "live-boundary-turn".to_string(),
                     user_message_id: "live-boundary-user".to_string(),
@@ -4075,6 +5768,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_event_streams_end_when_the_bridge_drains() {
+        use futures_util::StreamExt;
+
+        let state = test_state("event-stream-shutdown").await;
+        let headers = authorized_headers(&state).await;
+        let mut events = Box::pin(super::guard_session_stream(
+            futures_util::stream::iter([1]).chain(futures_util::stream::pending()),
+            headers.clone(),
+            state.clone(),
+        ));
+        assert_eq!(events.next().await, Some(1));
+        let waiting = events.next();
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+
+        state.close_session_streams();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut late_events = Box::pin(super::guard_session_stream(
+            futures_util::stream::iter([1]),
+            headers,
+            state,
+        ));
+        assert_eq!(late_events.next().await, None);
+    }
+
+    #[tokio::test]
     async fn session_event_replay_is_isolated_to_requested_session() {
         let state = test_state("session-event-replay-isolation").await;
         let first_session = create_api_test_session(&state, "replay-first").await;
@@ -4110,6 +5835,7 @@ mod tests {
         let state = test_state("session-event-replay-order").await;
         let session_id = create_api_test_session(&state, "replay-order").await;
         state.publish_event(SessionEvent::MessageCreated(ChatMessage {
+            assistant_phase: None,
             id: "replay-message".to_string(),
             session_id: session_id.clone(),
             role: MessageRole::Assistant,
@@ -4458,8 +6184,113 @@ for line in sys.stdin:
         );
     }
 
+    #[tokio::test]
+    async fn agent_commands_list_skills_for_the_session_or_selected_agent() {
+        let root = test_path("agent-skills");
+        for (folder, name) in [(".agents", "shared-fixture"), (".pi", "pi-fixture")] {
+            let skill_dir = root.join(folder).join("skills").join(name);
+            fs::create_dir_all(&skill_dir).unwrap();
+            fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: A test skill\n---\nTest instructions"),
+            )
+            .unwrap();
+        }
+        let mut state = AppState::new_with_paths(
+            root.join("settings.json"),
+            root.join("runtime.json"),
+            root.join("metadata.json"),
+        )
+        .await;
+        state
+            .set_client_auth_path_for_test(root.join("client-auth.json"))
+            .await;
+        let state = Arc::new(state);
+        let project = state
+            .create_project(CreateProjectInput {
+                name: "Agent skills".into(),
+                root_path: root.to_string_lossy().into_owned(),
+            })
+            .await;
+        let session = state
+            .create_session(CreateSessionInput {
+                client_session_id: uuid::Uuid::new_v4().to_string(),
+                project_id: project.id.clone(),
+                title: Some("Pi skills".into()),
+                agent: AgentKind::Pi,
+                brief_reply_mode: false,
+                approval_mode: Default::default(),
+                provider_id: None,
+                reasoning_effort: None,
+                model: None,
+            })
+            .await
+            .unwrap();
+        let headers = authorized_headers(&state).await;
+        fs::write(
+            root.join("metadata.agent-resources.json"),
+            serde_json::json!({
+                "global": {"pi": {"skills": {"mode": "off"}}},
+                "sessions": {
+                    (session.id.as_str()): {"skills": {"mode": "only", "names": ["pi-fixture"]}}
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for (query, kind, includes_shared_skill, includes_pi_skill) in [
+            (
+                serde_json::json!({"session_id": session.id, "agent": "acp"}),
+                "pi",
+                false,
+                true,
+            ),
+            (
+                serde_json::json!({"project_id": project.id, "agent": "acp"}),
+                "acp",
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"project_id": project.id, "agent": "pi"}),
+                "pi",
+                false,
+                false,
+            ),
+        ] {
+            let response = super::list_agent_commands(
+                headers.clone(),
+                Query(serde_json::from_value(query).unwrap()),
+                State(state.clone()),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let result: Value = serde_json::from_slice(&body).unwrap();
+            let groups = result["data"].as_array().unwrap();
+            for group in groups {
+                let commands = group["commands"].as_array().unwrap();
+                assert_eq!(
+                    commands
+                        .iter()
+                        .any(|command| command["name"] == "$shared-fixture"),
+                    group["kind"] == kind && includes_shared_skill
+                );
+                assert_eq!(
+                    commands
+                        .iter()
+                        .any(|command| command["name"] == "$pi-fixture"),
+                    group["kind"] == kind && includes_pi_skill
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn test_message(id: &str, role: MessageRole, content: &str) -> ChatMessage {
         ChatMessage {
+            assistant_phase: None,
             id: id.to_string(),
             session_id: "session".to_string(),
             role,
@@ -4798,6 +6629,8 @@ for line in sys.stdin:
                     headers: Vec::new(),
                     env: Vec::new(),
                 }]),
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -4874,6 +6707,8 @@ for line in sys.stdin:
                         env: Vec::new(),
                     },
                 ]),
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -4926,6 +6761,8 @@ for line in sys.stdin:
                     headers: Vec::new(),
                     env: Vec::new(),
                 }]),
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -5035,6 +6872,8 @@ for line in sys.stdin:
                         env: Vec::new(),
                     },
                 ]),
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -5115,6 +6954,8 @@ for line in sys.stdin:
                     headers: Vec::new(),
                     env: Vec::new(),
                 }]),
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -5181,6 +7022,8 @@ for line in sys.stdin:
                         env: Vec::new(),
                     },
                 ]),
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -5243,6 +7086,8 @@ for line in sys.stdin:
                     headers: Vec::new(),
                     env: Vec::new(),
                 }]),
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -5342,6 +7187,8 @@ for line in sys.stdin:
                     }],
                     env: Vec::new(),
                 }]),
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -5446,6 +7293,8 @@ data: {\"type\":\"done\"}\n\n",
                     headers: Vec::new(),
                     env: Vec::new(),
                 }]),
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -5524,6 +7373,8 @@ data: {\"type\":\"done\"}\n\n",
                     headers: Vec::new(),
                     env: Vec::new(),
                 }]),
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -5581,5 +7432,50 @@ data: {\"type\":\"done\"}\n\n",
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("omni-code-bridge-{prefix}-{unique}"))
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UsageQueryParams {
+    since: Option<String>,
+    until: Option<String>,
+    project_id: Option<String>,
+    session_id: Option<String>,
+    agent: Option<String>,
+    model: Option<String>,
+}
+
+async fn get_usage(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<UsageQueryParams>,
+) -> impl IntoResponse {
+    if let Err(error) = authorize_request(&headers, &state).await {
+        return error.into_response();
+    }
+    let query = crate::usage::UsageQuery {
+        since: params
+            .since
+            .as_deref()
+            .and_then(|value| crate::usage::parse_bound(value, false)),
+        until: params
+            .until
+            .as_deref()
+            .and_then(|value| crate::usage::parse_bound(value, true)),
+        project_id: params.project_id.filter(|value| !value.is_empty()),
+        session_id: params.session_id.filter(|value| !value.is_empty()),
+        agent: params
+            .agent
+            .as_deref()
+            .and_then(crate::usage::agent_from_query),
+        model: params.model.filter(|value| !value.is_empty()),
+    };
+    match tokio::task::spawn_blocking(move || crate::usage::compute_usage_cached(query)).await {
+        Ok(summary) => Json(ApiResponse { data: summary }).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "usage aggregation failed",
+        )
+            .into_response(),
     }
 }

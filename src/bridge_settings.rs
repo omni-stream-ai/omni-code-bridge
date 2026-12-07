@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -37,6 +40,52 @@ pub struct AiApprovalPromptInput {
     pub prompt: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRuntimeLifecycle {
+    Turn,
+    Session,
+}
+
+impl Default for AgentRuntimeLifecycle {
+    fn default() -> Self {
+        Self::Session
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentRuntimePolicy {
+    #[serde(default)]
+    pub lifecycle: AgentRuntimeLifecycle,
+    #[serde(default = "default_agent_runtime_idle_timeout")]
+    pub idle_timeout_seconds: u64,
+    #[serde(default = "default_agent_runtime_shutdown_grace")]
+    pub shutdown_grace_seconds: u64,
+    #[serde(default = "default_agent_runtime_max_processes")]
+    pub max_processes_per_plugin: u32,
+}
+
+const fn default_agent_runtime_idle_timeout() -> u64 {
+    600
+}
+const fn default_agent_runtime_shutdown_grace() -> u64 {
+    5
+}
+const fn default_agent_runtime_max_processes() -> u32 {
+    2
+}
+
+impl Default for AgentRuntimePolicy {
+    fn default() -> Self {
+        Self {
+            lifecycle: AgentRuntimeLifecycle::default(),
+            idle_timeout_seconds: default_agent_runtime_idle_timeout(),
+            shutdown_grace_seconds: default_agent_runtime_shutdown_grace(),
+            max_processes_per_plugin: default_agent_runtime_max_processes(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeSettings {
     /// Last explicitly selected mode, copied only when creating a conversation.
@@ -51,6 +100,14 @@ pub struct BridgeSettings {
     /// Experimental ACP agent server configurations (sorted by priority)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acp_servers: Vec<AcpServerConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) built_in_plugins: BTreeMap<String, crate::built_in_plugins::PluginSettings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) agent_runtime_plugins: BTreeMap<String, crate::agent_runtime_plugins::Installation>,
+    #[serde(default)]
+    pub agent_runtime_policy: AgentRuntimePolicy,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_runtime_policy_overrides: BTreeMap<String, AgentRuntimePolicy>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,6 +120,10 @@ pub struct BridgeSettingsInput {
     /// ACP agent server configurations (replaces existing list when set)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_servers: Option<Vec<AcpServerConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_runtime_policy: Option<AgentRuntimePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_runtime_policy_overrides: Option<BTreeMap<String, AgentRuntimePolicy>>,
 }
 
 pub struct BridgeSettingsStore {
@@ -96,6 +157,10 @@ impl Default for BridgeSettings {
             default_approval_mode: Default::default(),
             model_providers: Vec::new(),
             acp_servers: Vec::new(),
+            built_in_plugins: BTreeMap::new(),
+            agent_runtime_plugins: BTreeMap::new(),
+            agent_runtime_policy: AgentRuntimePolicy::default(),
+            agent_runtime_policy_overrides: BTreeMap::new(),
         }
     }
 }
@@ -123,26 +188,8 @@ impl BridgeSettingsStore {
     }
 
     pub async fn load_from_path_strict(path: PathBuf) -> Result<Self> {
-        let settings = match tokio::fs::read_to_string(&path).await {
-            Ok(body) => {
-                let settings =
-                    serde_json::from_str::<BridgeSettings>(&body).with_context(|| {
-                        format!("failed to parse bridge settings at {}", path.display())
-                    })?;
-                validate_bridge_settings(&settings).map_err(anyhow::Error::msg)?;
-                settings
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let settings = BridgeSettings::default();
-                write_settings(&path, &settings).await?;
-                settings
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("failed to read bridge settings: {}", path.display())
-                });
-            }
-        };
+        let settings = load_settings_from_path(&path).await?.unwrap_or_default();
+        validate_bridge_settings(&settings).map_err(anyhow::Error::msg)?;
         Ok(Self {
             path,
             settings: RwLock::new(settings),
@@ -153,6 +200,10 @@ impl BridgeSettingsStore {
         self.settings.read().await.clone()
     }
 
+    pub(crate) fn agent_plugin_root(&self) -> PathBuf {
+        self.path.with_file_name("agent-runtime-plugins")
+    }
+
     pub async fn update<F>(&self, update: F) -> Result<BridgeSettings>
     where
         F: FnOnce(&mut BridgeSettings),
@@ -160,6 +211,18 @@ impl BridgeSettingsStore {
         let mut settings = self.settings.write().await;
         let mut next = settings.clone();
         update(&mut next);
+        write_settings(&self.path, &next).await?;
+        *settings = next;
+        Ok(settings.clone())
+    }
+
+    pub async fn try_update<F>(&self, update: F) -> Result<BridgeSettings>
+    where
+        F: FnOnce(&mut BridgeSettings) -> Result<()>,
+    {
+        let mut settings = self.settings.write().await;
+        let mut next = settings.clone();
+        update(&mut next)?;
         write_settings(&self.path, &next).await?;
         *settings = next;
         Ok(settings.clone())
@@ -198,17 +261,43 @@ async fn write_settings(path: &PathBuf, settings: &BridgeSettings) -> Result<()>
     result.with_context(|| format!("failed to write bridge settings: {}", path.display()))
 }
 
-pub async fn load_settings_from_path(path: &PathBuf) -> Result<BridgeSettings> {
-    let body = tokio::fs::read_to_string(path)
-        .await
-        .with_context(|| format!("failed to read bridge settings: {}", path.display()))?;
+pub async fn load_settings_from_path(path: &Path) -> Result<Option<BridgeSettings>> {
+    let body = match tokio::fs::read_to_string(path).await {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read bridge settings: {}", path.display()));
+        }
+    };
     serde_json::from_str::<BridgeSettings>(&body)
+        .map(Some)
         .with_context(|| format!("failed to parse bridge settings at {}", path.display()))
 }
 
 pub fn validate_bridge_settings(settings: &BridgeSettings) -> Result<(), String> {
     validate_model_providers(&settings.model_providers)?;
     validate_acp_servers(&settings.acp_servers)?;
+    validate_agent_runtime_policy(&settings.agent_runtime_policy)?;
+    for (id, policy) in &settings.agent_runtime_policy_overrides {
+        if id.trim().is_empty() {
+            return Err("agent runtime policy override id must not be empty".into());
+        }
+        validate_agent_runtime_policy(policy)?;
+    }
+    Ok(())
+}
+
+pub fn validate_agent_runtime_policy(policy: &AgentRuntimePolicy) -> Result<(), String> {
+    if policy.idle_timeout_seconds == 0 || policy.idle_timeout_seconds > 86_400 {
+        return Err("agent runtime idle timeout must be between 1 and 86400 seconds".into());
+    }
+    if policy.shutdown_grace_seconds > 300 {
+        return Err("agent runtime shutdown grace must be at most 300 seconds".into());
+    }
+    if policy.max_processes_per_plugin == 0 || policy.max_processes_per_plugin > 64 {
+        return Err("agent runtime max processes must be between 1 and 64".into());
+    }
     Ok(())
 }
 
@@ -288,11 +377,39 @@ pub fn validate_model_providers(providers: &[ModelProviderConfig]) -> Result<(),
     Ok(())
 }
 
+pub fn validate_model_provider_update(
+    providers: &[ModelProviderConfig],
+    previous: &[ModelProviderConfig],
+) -> Result<(), String> {
+    validate_model_providers(providers)?;
+    let missing_model = |provider: &ModelProviderConfig| {
+        provider
+            .model
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty())
+    };
+    for provider in providers.iter().filter(|provider| missing_model(provider)) {
+        let already_missing = previous
+            .iter()
+            .any(|saved| saved.id == provider.id && missing_model(saved));
+        if !already_missing {
+            return Err(format!("provider {} model must not be empty", provider.id));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_acp_servers(servers: &[AcpServerConfig]) -> Result<(), String> {
     let mut seen_ids = std::collections::HashSet::new();
     for server in servers {
         if server.id.trim().is_empty() {
             return Err("ACP server id must not be empty".to_string());
+        }
+        if crate::agent_runtime_plugins::is_plugin_provider(&server.id) {
+            return Err(format!(
+                "ACP server ID {} is reserved for Agent runtime plugins",
+                server.id
+            ));
         }
         if !seen_ids.insert(&server.id) {
             return Err(format!("duplicate ACP server id: {}", server.id));
@@ -454,6 +571,10 @@ mod tests {
                 default_approval_mode: Default::default(),
                 model_providers: Vec::new(),
                 acp_servers: Vec::new(),
+                built_in_plugins: Default::default(),
+                agent_runtime_plugins: Default::default(),
+                agent_runtime_policy: Default::default(),
+                agent_runtime_policy_overrides: Default::default(),
             }),
         };
 
@@ -478,7 +599,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_from_path_strict_creates_defaults_when_missing() {
+    async fn load_from_path_strict_saves_defaults_only_on_update() {
         let path = test_path("strict-missing-settings");
         tokio::fs::remove_file(&path).await.ok();
 
@@ -489,8 +610,16 @@ mod tests {
         assert!(settings.model_providers.is_empty());
         assert!(settings.acp_servers.is_empty());
 
-        let body = tokio::fs::read_to_string(&path).await.unwrap();
-        assert!(!body.is_empty());
+        assert!(!path.exists());
+        store
+            .update(|settings| settings.ai_approval.enabled = true)
+            .await
+            .unwrap();
+        let saved = super::load_settings_from_path(&path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saved.ai_approval.enabled);
         let _ = tokio::fs::remove_file(&path).await;
     }
 
@@ -558,6 +687,36 @@ mod tests {
             },
         ];
         assert!(validate_model_providers(&providers).is_ok());
+    }
+
+    #[test]
+    fn provider_updates_require_models_and_accept_existing_incomplete_settings() {
+        let mut legacy = ModelProviderConfig {
+            id: "legacy".into(),
+            name: "Legacy provider".into(),
+            base_url: "https://models.example/v1".into(),
+            api_key: String::new(),
+            model: None,
+            format: crate::models::ApiFormat::OpenAiCompatible,
+            enabled: true,
+            priority: 0,
+        };
+        assert!(super::validate_model_provider_update(&[legacy.clone()], &[]).is_err());
+
+        let mut new = legacy.clone();
+        new.id = "new".into();
+        new.model = Some("  ".into());
+        let previous = [legacy.clone()];
+        assert!(
+            super::validate_model_provider_update(&[legacy.clone(), new.clone()], &previous)
+                .is_err()
+        );
+        new.model = Some("new-model".into());
+        assert!(super::validate_model_provider_update(&[legacy.clone(), new], &previous).is_ok());
+
+        legacy.model = Some("legacy-model".into());
+        assert!(super::validate_model_provider_update(&[legacy.clone()], &previous).is_ok());
+        assert!(super::validate_model_provider_update(&previous, &[legacy]).is_err());
     }
 
     #[test]
@@ -769,6 +928,10 @@ mod tests {
             project_ai_approval: Default::default(),
             default_approval_mode: Default::default(),
             model_providers: Vec::new(),
+            built_in_plugins: Default::default(),
+            agent_runtime_plugins: Default::default(),
+            agent_runtime_policy: Default::default(),
+            agent_runtime_policy_overrides: Default::default(),
             acp_servers: vec![
                 crate::models::AcpServerConfig {
                     id: "kiro-local".to_string(),
@@ -842,7 +1005,8 @@ mod tests {
             .join("settings.acp.example.json");
         let settings = super::load_settings_from_path(&path)
             .await
-            .expect("checked-in ACP example should load");
+            .expect("checked-in ACP example should load")
+            .expect("checked-in ACP example should exist");
         validate_bridge_settings(&settings).expect("checked-in ACP example should validate");
         assert_eq!(settings.acp_servers.len(), 4);
         assert!(

@@ -5,6 +5,8 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - crates/omni-codex-adapter/**
+      - crates/omni-agent-adapters/**
       - .github/workflows/release.yml
   workflow_dispatch:
 
@@ -13,6 +15,7 @@ permissions:
 
 env:
   BIN_NAME: omni-code-bridge
+  PI_VERSION: 1.8.0
   HOMEBREW_TAP_REPO: omni-stream-ai/homebrew-omni-code-bridge
   AUR_REPO: omni-code-bridge-bin
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -150,6 +153,72 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      - name: Build bundled agent adapters
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} --target-dir target \
+            --manifest-path crates/omni-agent-adapters/Cargo.toml
+          cargo build --release --locked --target ${{ matrix.target }} --target-dir target \
+            --manifest-path crates/omni-codex-adapter/Cargo.toml
+
+      - name: Fetch bundled Pi CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-gnu) pi_asset="pi-linux-x64.tar.gz" ;;
+            aarch64-unknown-linux-gnu) pi_asset="pi-linux-arm64.tar.gz" ;;
+            aarch64-apple-darwin) pi_asset="pi-darwin-arm64.tar.gz" ;;
+            x86_64-apple-darwin) pi_asset="pi-darwin-x64.tar.gz" ;;
+            x86_64-pc-windows-msvc) pi_asset="pi-windows-x64.zip" ;;
+            *) echo "unsupported target ${{ matrix.target }}" >&2; exit 1 ;;
+          esac
+          base="https://github.com/earendil-works/pi/releases/download/v${PI_VERSION}"
+          mkdir -p pi-download
+          curl -fsSL -o "pi-download/${pi_asset}" "${base}/${pi_asset}"
+          curl -fsSL -o pi-download/SHA256SUMS "${base}/SHA256SUMS"
+          expected="$(awk -v asset="${pi_asset}" '$2 == asset { print $1 }' pi-download/SHA256SUMS)"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "pi-download/${pi_asset}" | awk '{print $1}')"
+          else
+            actual="$(shasum -a 256 "pi-download/${pi_asset}" | awk '{print $1}')"
+          fi
+          test -n "${expected}" && test "${expected}" = "${actual}"
+          mkdir -p "dist/${{ matrix.asset_name }}/vendor"
+          if [[ "${pi_asset}" == *.zip ]]; then
+            unzip -q "pi-download/${pi_asset}" -d "dist/${{ matrix.asset_name }}/vendor"
+          else
+            tar -xzf "pi-download/${pi_asset}" -C "dist/${{ matrix.asset_name }}/vendor"
+          fi
+          # Normalize every archive layout to vendor/pi/pi[.exe] next to the
+          # bundled adapters so the runtime lookup is platform-independent.
+          dest="dist/${{ matrix.asset_name }}/vendor"
+          if [[ ! -f "${dest}/pi/pi" && ! -f "${dest}/pi/pi.exe" ]]; then
+            found="$(find "${dest}" -type f \( -name pi -o -name pi.exe \) | head -n1)"
+            if [[ -z "${found}" ]]; then echo "bundled pi binary not found" >&2; exit 1; fi
+            root="$(dirname "${found}")"
+            if [[ "${root}" == "${dest}" ]]; then
+              mv "${dest}" "${dest}.flat"
+              mkdir -p "${dest}"
+              mv "${dest}.flat" "${dest}/pi"
+            elif [[ "${root}" != "${dest}/pi" ]]; then
+              rm -rf "${dest}/pi"
+              mv "${root}" "${dest}/pi"
+            fi
+          fi
+
+      - name: Stage bundled adapters
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_dir="target/${{ matrix.target }}/release"
+          for adapter in codex claude opencode pi; do
+            binary="omni-${adapter}-adapter"
+            if [[ "${{ runner.os }}" == "Windows" ]]; then binary="${binary}.exe"; fi
+            cp "${target_dir}/${binary}" "dist/${{ matrix.asset_name }}/"
+          done
+
       - name: Package Unix artifact
         if: runner.os != 'Windows'
         shell: bash
@@ -172,11 +241,163 @@ jobs:
           name: ${{ matrix.asset_name }}
           path: dist/${{ matrix.asset_name }}.${{ matrix.archive_ext }}
 
+  build-codex-adapter:
+    name: Build Codex adapter ${{ matrix.platform }}
+    needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            binary_name: omni-codex-adapter
+            asset_name: omni-codex-adapter-linux-x86_64
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            platform: linux-aarch64
+            binary_name: omni-codex-adapter
+            asset_name: omni-codex-adapter-linux-aarch64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            platform: macos-aarch64
+            binary_name: omni-codex-adapter
+            asset_name: omni-codex-adapter-macos-aarch64
+          - os: macos-14
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            binary_name: omni-codex-adapter
+            asset_name: omni-codex-adapter-macos-x86_64
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            binary_name: omni-codex-adapter.exe
+            asset_name: omni-codex-adapter-windows-x86_64.exe
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross-compilation tools (Linux aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Build Codex adapter
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} \
+            --manifest-path crates/omni-codex-adapter/Cargo.toml
+
+      - name: Stage raw adapter binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "crates/omni-codex-adapter/target/${{ matrix.target }}/release/${{ matrix.binary_name }}" \
+            "dist/${{ matrix.asset_name }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "dist/${{ matrix.asset_name }}" | tee "dist/${{ matrix.asset_name }}.sha256"
+          else
+            shasum -a 256 "dist/${{ matrix.asset_name }}" | tee "dist/${{ matrix.asset_name }}.sha256"
+          fi
+
+      - name: Upload raw adapter artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: |
+            dist/${{ matrix.asset_name }}
+            dist/${{ matrix.asset_name }}.sha256
+
+  build-agent-adapters:
+    name: Build Claude/OpenCode/Pi adapters ${{ matrix.platform }}
+    needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            platform: linux-aarch64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            platform: macos-aarch64
+          - os: macos-14
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross-compilation tools (Linux aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Build agent adapters
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} --target-dir target \
+            --manifest-path crates/omni-agent-adapters/Cargo.toml
+
+      - name: Stage raw adapter binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          target_dir="target/${{ matrix.target }}/release"
+          for adapter in claude opencode pi; do
+            binary="omni-${adapter}-adapter"
+            suffix=""
+            if [[ "${{ runner.os }}" == "Windows" ]]; then
+              binary="${binary}.exe"
+              suffix=".exe"
+            fi
+            asset="omni-${adapter}-adapter-${{ matrix.platform }}${suffix}"
+            cp "${target_dir}/${binary}" "dist/${asset}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "dist/${asset}" | tee "dist/${asset}.sha256"
+            else
+              shasum -a 256 "dist/${asset}" | tee "dist/${asset}.sha256"
+            fi
+          done
+
+      - name: Upload raw adapter artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-adapters-${{ matrix.platform }}
+          path: dist/omni-*-adapter-*
+
   release:
     name: Publish Release
     needs:
       - prepare-release
       - build
+      - build-codex-adapter
+      - build-agent-adapters
     if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     steps:
@@ -212,6 +433,28 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Summarize adapter checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## Adapter SHA-256"
+            echo ""
+            echo "Copy these into the matching plugin manifests."
+            echo ""
+            for adapter in codex claude opencode pi; do
+              echo "### omni-${adapter}-adapter"
+              echo ""
+              for platform in linux-x86_64 linux-aarch64 macos-aarch64 macos-x86_64; do
+                asset="dist/omni-${adapter}-adapter-${platform}"
+                echo "- \`${platform}\`: \`$(sha256sum "$asset" | awk '{print $1}')\`"
+              done
+              asset="dist/omni-${adapter}-adapter-windows-x86_64.exe"
+              echo "- \`windows-x86_64\`: \`$(sha256sum "$asset" | awk '{print $1}')\`"
+              echo ""
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build release notes
         id: changelog

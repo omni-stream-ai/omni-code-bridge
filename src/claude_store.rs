@@ -18,6 +18,7 @@ pub struct ClaudeArchiveSummary {
     pub fingerprint: u64,
     pub projects: HashMap<String, ProjectSummary>,
     pub sessions: HashMap<String, SessionSummary>,
+    pub native_titles: HashMap<String, String>,
     pub session_files: HashMap<String, PathBuf>,
 }
 
@@ -29,6 +30,7 @@ pub struct ClaudeMessages {
 struct ParsedSessionSummaryRecord {
     project: ProjectSummary,
     session: SessionSummary,
+    native_title: Option<String>,
     session_file: PathBuf,
 }
 
@@ -47,6 +49,7 @@ pub fn load_claude_archive_summary() -> ClaudeArchiveSummary {
                 fingerprint: 0,
                 projects: HashMap::new(),
                 sessions: HashMap::new(),
+                native_titles: HashMap::new(),
                 session_files: HashMap::new(),
             };
         }
@@ -56,6 +59,7 @@ pub fn load_claude_archive_summary() -> ClaudeArchiveSummary {
         fingerprint,
         projects: HashMap::new(),
         sessions: HashMap::new(),
+        native_titles: HashMap::new(),
         session_files: HashMap::new(),
     };
 
@@ -63,6 +67,11 @@ pub fn load_claude_archive_summary() -> ClaudeArchiveSummary {
         let Some(record) = parse_session_summary_file(&path) else {
             continue;
         };
+        if let Some(title) = record.native_title {
+            archive
+                .native_titles
+                .insert(record.session.id.clone(), title);
+        }
         archive
             .session_files
             .insert(record.session.id.clone(), record.session_file.clone());
@@ -123,8 +132,11 @@ pub fn load_claude_messages(path: &Path) -> Option<ClaudeMessages> {
                     &mut pending_id,
                     pending_timestamp,
                 );
-                if let Some(text) = extract_user_text(&value) {
+                if let Some(text) =
+                    extract_user_text(&value).filter(|text| !is_local_command_metadata(text))
+                {
                     messages.push(ChatMessage {
+                        assistant_phase: None,
                         id: value
                             .get("uuid")
                             .and_then(Value::as_str)
@@ -196,6 +208,7 @@ fn flush_pending_claude_assistant(
         .take()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     messages.push(ChatMessage {
+        assistant_phase: None,
         id,
         session_id: session_id.to_string(),
         role: MessageRole::Assistant,
@@ -210,6 +223,8 @@ fn parse_session_summary_file(path: &Path) -> Option<ParsedSessionSummaryRecord>
     let mut cwd = None;
     let mut updated_at = None;
     let mut first_user_message = None;
+    let mut custom_title = None;
+    let mut ai_title = None;
     let mut last_preview = None;
 
     for line in content.lines() {
@@ -237,6 +252,16 @@ fn parse_session_summary_file(path: &Path) -> Option<ParsedSessionSummaryRecord>
         }
 
         match line_type {
+            "custom-title" => {
+                if let Some(title) = value.get("customTitle").and_then(Value::as_str) {
+                    custom_title = Some(title.trim().to_owned());
+                }
+            }
+            "ai-title" => {
+                if let Some(title) = value.get("aiTitle").and_then(Value::as_str) {
+                    ai_title = Some(title.trim().to_owned());
+                }
+            }
             "user" => {
                 if let Some(text) = extract_summary_user_text(&value) {
                     if first_user_message.is_none() {
@@ -263,9 +288,12 @@ fn parse_session_summary_file(path: &Path) -> Option<ParsedSessionSummaryRecord>
     let cwd = cwd?;
     let updated_at = updated_at.unwrap_or_else(Utc::now);
     let project_id = project_id_for_path(&cwd);
-    let session_title = first_user_message
-        .as_deref()
-        .map(|text| truncate_preview(text, 32))
+    let native_title = custom_title
+        .filter(|title| !title.is_empty())
+        .or_else(|| ai_title.filter(|title| !title.is_empty()));
+    let session_title = native_title
+        .clone()
+        .or_else(|| first_user_message.as_deref().map(claude_title))
         .unwrap_or_else(|| {
             path.file_stem()
                 .map(|name| name.to_string_lossy().to_string())
@@ -303,6 +331,7 @@ fn parse_session_summary_file(path: &Path) -> Option<ParsedSessionSummaryRecord>
             profile_id: None,
             profile_name: None,
         },
+        native_title,
         session_file: path.to_path_buf(),
     })
 }
@@ -317,6 +346,11 @@ fn is_tool_result(value: &Value) -> bool {
                 .all(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
         })
         .unwrap_or(false)
+}
+
+pub(crate) fn claude_title(text: &str) -> String {
+    let text = text.trim();
+    truncate_preview(text.lines().next().unwrap_or(text), 32)
 }
 
 fn extract_user_text(value: &Value) -> Option<String> {
@@ -374,7 +408,7 @@ fn sanitize_summary_user_text(text: &str, value: &Value) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty()
         || trimmed == "[Request interrupted by user]"
-        || trimmed.starts_with("<local-command-caveat>")
+        || is_local_command_metadata(trimmed)
         || trimmed.starts_with("<task-notification>")
         || is_task_notification_message(value)
         || is_compact_summary_message(value)
@@ -417,8 +451,20 @@ fn is_task_notification_message(value: &Value) -> bool {
     value.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification")
 }
 
+pub(crate) fn is_local_command_metadata(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("<local-command-caveat>")
+        || text.starts_with("<local-command-stdout>")
+        || text.starts_with("<local-command-stderr>")
+        || (is_command_wrapper_message(text)
+            && extract_tag_text(text, "command-args")
+                .and_then(normalize_text)
+                .is_none())
+}
+
 fn is_command_wrapper_message(text: &str) -> bool {
-    text.contains("<command-name>") || text.contains("<command-message>")
+    let text = text.trim_start();
+    text.starts_with("<command-name>") || text.starts_with("<command-message>")
 }
 
 fn is_synthetic_assistant_message(value: &Value) -> bool {
@@ -525,6 +571,25 @@ mod tests {
         assert_eq!(messages[0].content, "hello claude");
         assert_eq!(messages[1].role, MessageRole::Assistant);
         assert_eq!(messages[1].content, "hello user");
+    }
+
+    #[test]
+    fn claude_history_omits_local_command_wrappers_and_titles_use_the_first_line() {
+        let file = temp_jsonl_file(
+            "claude-local-command-history",
+            &[
+                r#"{"type":"user","sessionId":"claude-history","cwd":"/tmp/project","uuid":"clear","message":{"content":"<command-name>/clear</command-name><command-args></command-args>"}}"#,
+                r#"{"type":"user","sessionId":"claude-history","cwd":"/tmp/project","uuid":"caveat","isMeta":true,"message":{"content":"<local-command-caveat>local only</local-command-caveat>"}}"#,
+                r#"{"type":"user","sessionId":"claude-history","cwd":"/tmp/project","uuid":"u1","message":{"content":"Review the widget\n\n<pasted_content>details</pasted_content>"}}"#,
+            ],
+        );
+        let history = load_claude_messages(&file).unwrap();
+        assert_eq!(history.messages.len(), 1);
+        assert!(history.messages[0].content.contains("<pasted_content>"));
+        assert_eq!(
+            parse_session_summary_file(&file).unwrap().session.title,
+            "Review the widget",
+        );
     }
 
     #[test]

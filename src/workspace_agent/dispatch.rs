@@ -24,6 +24,16 @@ pub(super) struct PlannedTask {
     #[serde(default)]
     depends_on: Vec<usize>,
 }
+
+pub(super) fn requirement_draft(tasks: &[PlannedTask], project: &str) -> Option<String> {
+    (!tasks.is_empty() && tasks.iter().all(|task| task.project_id == project)).then(|| {
+        tasks
+            .iter()
+            .map(|task| format!("{}\n{}", task.title, task.instruction))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    })
+}
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
@@ -64,11 +74,25 @@ pub(super) struct DispatchTask {
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/workspace-agent/dispatch", get(list))
         .route(
             "/workspace-agent/dispatch/settings",
             get(settings).put(save_settings),
         )
         .route("/workspace-agent/dispatch/{id}/control", post(control))
+}
+
+async fn list(
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<ApiResponse<Value>>, ApiError> {
+    crate::api::authorize_request(&headers, &state).await?;
+    let query = client_scope(&headers, &state, query).await?;
+    let memory = state.workspace_agent.memory.lock().await;
+    Ok(Json(ApiResponse {
+        data: json!({"dispatch_tasks": snapshot(&memory, &query)}),
+    }))
 }
 async fn settings(
     headers: HeaderMap,
@@ -81,7 +105,8 @@ async fn settings(
     let agent = configuration.agent;
     let approval_mode = configuration.approval_mode.unwrap_or_default();
     Ok(Json(ApiResponse {
-        data: json!({"agent":agent, "approval_mode": approval_mode}),
+        data: json!({"agent":agent, "approval_mode": approval_mode,
+            "assistant_mode": conversations::mode(&memory, &query)}),
     }))
 }
 async fn save_settings(
@@ -139,22 +164,29 @@ pub(super) fn preserve_references(
     references: &[references::ComposerReference],
 ) {
     for task in plan {
-        for reference in references
-            .iter()
-            .filter(|reference| reference.project_id() == task.project_id)
-        {
-            match reference {
-                references::ComposerReference::Skill { name, .. } => {
-                    let marker = format!("${name}");
-                    if task.instruction.split_whitespace().next() != Some(marker.as_str()) {
-                        task.instruction = format!("{marker} {}", task.instruction);
-                    }
+        preserve_instruction_references(&mut task.instruction, &task.project_id, references);
+    }
+}
+
+pub(super) fn preserve_instruction_references(
+    instruction: &mut String,
+    project_id: &str,
+    references: &[references::ComposerReference],
+) {
+    for reference in references
+        .iter()
+        .filter(|reference| reference.project_id() == project_id)
+    {
+        match reference {
+            references::ComposerReference::Skill { name, .. } => {
+                let marker = format!("${name}");
+                if instruction.split_whitespace().next() != Some(marker.as_str()) {
+                    *instruction = format!("{marker} {instruction}");
                 }
-                references::ComposerReference::File { path, .. } => {
-                    if !task.instruction.contains(path) {
-                        task.instruction
-                            .push_str(&format!("\nReferenced project file: @{path}"));
-                    }
+            }
+            references::ComposerReference::File { path, .. } => {
+                if !instruction.contains(path) {
+                    instruction.push_str(&format!("\nReferenced project file: @{path}"));
                 }
             }
         }
@@ -205,6 +237,8 @@ pub(super) struct ParentRequest {
     pub(super) id: String,
     pub(super) scope_key: String,
     message: String,
+    #[serde(default)]
+    voice_call: bool,
     model_selection: Option<ModelSelection>,
     #[serde(default)]
     reported: HashMap<String, String>,
@@ -220,6 +254,7 @@ pub(super) fn link_parent(
     id: &str,
     query: &ScopeQuery,
     message: &str,
+    voice_call: bool,
     model_selection: Option<ModelSelection>,
     agent: AgentKind,
     approval_mode: crate::models::ApprovalMode,
@@ -241,6 +276,7 @@ pub(super) fn link_parent(
         id: id.into(),
         scope_key: chat_scope_key(query),
         message: message.into(),
+        voice_call,
         model_selection,
         reported: HashMap::new(),
         retry_at: None,
@@ -325,6 +361,25 @@ async fn persist_task(state: &AppState, mut task: DispatchTask) -> Result<(), St
     *memory = next;
     Ok(())
 }
+
+fn retry_instruction(instruction: &str) -> String {
+    const RESUME: &str = "Continue this task from the existing session and working tree. Inspect completed work before proceeding.";
+    let mut parts = instruction.trim_start().splitn(2, char::is_whitespace);
+    let marker = parts
+        .next()
+        .filter(|part| part.starts_with('$') && part.len() > 1);
+    let Some(marker) = marker else {
+        return format!("{RESUME} Original task: {instruction}");
+    };
+    // Skill selection is parsed from the first token of the turn.
+    let task = parts.next().unwrap_or_default().trim_start();
+    if task.is_empty() {
+        format!("{marker} {RESUME}")
+    } else {
+        format!("{marker} {RESUME} Original task: {task}")
+    }
+}
+
 async fn launch(state: &Arc<AppState>, task: &DispatchTask) -> Result<(), String> {
     let session = state
         .create_session(CreateSessionInput {
@@ -361,10 +416,7 @@ async fn launch(state: &Arc<AppState>, task: &DispatchTask) -> Result<(), String
     let mut content = if task.attempt == 0 {
         task.instruction.clone()
     } else {
-        format!(
-            "Continue this task from the existing session and working tree. Inspect completed work before proceeding. Original task: {}",
-            task.instruction
-        )
+        retry_instruction(&task.instruction)
     };
     let prerequisites = state
         .workspace_agent
@@ -399,6 +451,7 @@ async fn launch(state: &Arc<AppState>, task: &DispatchTask) -> Result<(), String
             prerequisite.title, prerequisite.project_id, prerequisite.session_id, result));
     }
     let command = CreateTurnCommand {
+        body_parts: None,
         command_id: task.turn_id.clone(),
         turn_id: task.turn_id.clone(),
         user_message_id: task.turn_id.clone(),
@@ -656,6 +709,22 @@ mod tests {
     use crate::models::{CreateProjectInput, ReasoningEffort, ResolvedProviderConfig};
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn dispatch_retry_keeps_the_original_skill_as_the_first_token() {
+        let prompt = retry_instruction(" $review\nInspect changed files using $other as a label");
+        assert!(prompt.starts_with("$review Continue this task"));
+        assert!(prompt.ends_with("Original task: Inspect changed files using $other as a label"));
+        assert_eq!(prompt.matches("$review").count(), 1);
+
+        let skill_only = retry_instruction("$review");
+        assert!(skill_only.starts_with("$review Continue this task"));
+        assert!(!skill_only.contains("Original task:"));
+
+        let plain = retry_instruction("Check the $25 expense");
+        assert!(plain.starts_with("Continue this task"));
+        assert!(plain.ends_with("Original task: Check the $25 expense"));
+    }
+
     #[derive(Default)]
     struct ReturnModel {
         inputs: Mutex<Vec<Value>>,
@@ -725,6 +794,12 @@ mod tests {
             json!({"reply":"Remembered.","memory_updates":[{"content":"Prefer concise Chinese replies."}]})
         } else if input["latest_user_message"] == "progress?" {
             json!({"reply":"The earlier work continues."})
+        } else if input["latest_user_message"] == "Read current settings" {
+            json!({"reply":"Current settings. No changes made.",
+                "settings_queries":["bridge/version","external/mcp/default/test/%2Fenabled"],
+                "project_choices":[input["available_projects"][0]["id"]],
+                "analyze":true,
+                "task_action":{"status":"completed","all":true,"tasks":[]}})
         } else {
             let project = input["available_projects"][0]["id"].as_str().unwrap();
             let tasks = if input["latest_user_message"]
@@ -736,7 +811,7 @@ mod tests {
             } else {
                 vec![plan(project, vec![])]
             };
-            json!({"reply":"Scheduled.","dispatch":tasks})
+            json!({"reply":"Review the requirement before starting work.","active_project_id":project,"new_session_instruction":"Implement and test the change","dispatch":tasks})
         };
         let chunk = json!({"id":"mock","object":"chat.completion.chunk","model":"mock","choices":[{"index":0,"delta":{"role":"assistant","content":output.to_string()},"finish_reason":null}]});
         let finish = json!({"id":"mock","object":"chat.completion.chunk","model":"mock","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
@@ -785,6 +860,8 @@ mod tests {
                 ]),
                 ai_approval: None,
                 acp_servers: None,
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .unwrap();
@@ -811,6 +888,10 @@ mod tests {
                 session_id: None,
             }),
             Json(ChatInput {
+                voice_call: false,
+                selected_session_id: None,
+                client_settings: Value::Null,
+                client_id: None,
                 references: Vec::new(),
                 configuration: None,
                 request_id: Some(id.clone()),
@@ -956,6 +1037,10 @@ mod tests {
                     session_id: None,
                 }),
                 Json(ChatInput {
+                    voice_call: false,
+                    selected_session_id: None,
+                    client_settings: Value::Null,
+                    client_id: None,
                     references: Vec::new(),
                     configuration: None,
                     request_id: None,
@@ -1148,11 +1233,17 @@ mod tests {
                 }]),
                 ai_approval: None,
                 acp_servers: None,
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .unwrap();
         let request_id = uuid::Uuid::new_v4().to_string();
         let input = || ChatInput {
+            voice_call: false,
+            selected_session_id: None,
+            client_settings: Value::Null,
+            client_id: None,
             references: Vec::new(),
             configuration: None,
             request_id: Some(request_id.clone()),
@@ -1192,6 +1283,10 @@ mod tests {
             State(state.clone()),
             Query(ScopeQuery::default()),
             Json(ChatInput {
+                voice_call: false,
+                selected_session_id: None,
+                client_settings: Value::Null,
+                client_id: None,
                 references: Vec::new(),
                 configuration: None,
                 request_id: None,
@@ -1216,6 +1311,10 @@ mod tests {
             State(state.clone()),
             Query(ScopeQuery::default()),
             Json(ChatInput {
+                voice_call: false,
+                selected_session_id: None,
+                client_settings: Value::Null,
+                client_id: None,
                 references: Vec::new(),
                 configuration: None,
                 request_id: Some(uuid::Uuid::new_v4().to_string()),
@@ -1348,6 +1447,7 @@ mod tests {
             .await;
         let auth = state
             .request_client_auth(ClientAuthRequestInput {
+                device_kind: None,
                 client_id: "dispatch-test".into(),
                 device_name: None,
             })
@@ -1582,6 +1682,7 @@ mod tests {
     async fn scoped_headers(state: &Arc<AppState>, id: &str) -> HeaderMap {
         let auth = state
             .request_client_auth(ClientAuthRequestInput {
+                device_kind: None,
                 client_id: id.into(),
                 device_name: None,
             })
@@ -1631,7 +1732,203 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn main_conversations_share_progress_and_memory_but_keep_context_and_models_separate() {
+    async fn stopping_main_chat_discards_pending_generation_and_allows_a_new_request() {
+        let (state, _, auth, _, _) = fixture().await;
+        let (model, model_server) = configure_return_model(&state).await;
+        model.hold_chats.store(true, Ordering::SeqCst);
+        let headers = conversation_headers(&auth, &uuid::Uuid::new_v4().to_string());
+        let other = conversation_headers(&auth, &uuid::Uuid::new_v4().to_string());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/workspace-agent/chat",
+            listener.local_addr().unwrap()
+        );
+        let app = router().with_state(state.clone());
+        let bridge = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let http = reqwest::Client::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let original = json!({"request_id":id,"message":"Hold this request"});
+        let request = http.post(&url).headers(headers.clone()).json(&original);
+        let pending = tokio::spawn(request.send());
+        tokio::time::timeout(Duration::from_secs(3), model.chat_entered.notified())
+            .await
+            .unwrap();
+
+        let cancel = |id: &str, headers: &HeaderMap| {
+            http.post(format!("{url}/{id}/cancel"))
+                .headers(headers.clone())
+        };
+        cancel(&id, &other)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(!pending.is_finished());
+        let response = cancel(&id, &headers)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(response["data"]["cancelled"], true);
+        let response = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(response["data"]["cancelled"], true);
+        model.chat_release.notify_one();
+
+        let delayed = uuid::Uuid::new_v4().to_string();
+        cancel(&delayed, &headers)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        for input in [
+            original,
+            json!({"request_id":delayed,"message":"Hold this request"}),
+        ] {
+            let response = http
+                .post(&url)
+                .headers(headers.clone())
+                .json(&input)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(response["data"]["cancelled"], true);
+        }
+        let next = submit_request(&state, &headers, None, "progress?").await;
+        let response = cancel(&next, &headers)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(response["data"]["cancelled"], false);
+        let memory = state.workspace_agent.memory.lock().await;
+        assert!(memory.dispatch_tasks.is_empty());
+        assert_eq!(memory.chat_receipts.len(), 1);
+        assert_eq!(model.inputs.lock().await.len(), 2);
+        let messages = memory.chats.values().flatten().collect::<Vec<_>>();
+        assert_eq!(messages.len(), 2);
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.content != "Hold this request")
+        );
+        bridge.abort();
+        model_server.abort();
+    }
+
+    #[tokio::test]
+    async fn assistant_auto_dispatch_returns_to_the_origin_after_switching_back_to_discussion() {
+        use conversations::{AssistantMode, ModeInput, save_mode};
+
+        let (state, worker, auth, project, root) = fixture().await;
+        let (_, server) = configure_return_model(&state).await;
+        let origin = uuid::Uuid::new_v4().to_string();
+        let headers = conversation_headers(&auth, &origin);
+        let other = conversation_headers(&auth, &uuid::Uuid::new_v4().to_string());
+        let read_settings = |headers: HeaderMap| settings(headers, State(state.clone()));
+        let set_mode = |assistant_mode| {
+            save_mode(
+                headers.clone(),
+                State(state.clone()),
+                Json(ModeInput { assistant_mode }),
+            )
+        };
+        assert_eq!(
+            read_settings(headers.clone()).await.unwrap().0.data["assistant_mode"],
+            "discuss"
+        );
+        assert_eq!(
+            set_mode(AssistantMode::AutoDispatch).await.unwrap().0.data["assistant_mode"],
+            "auto_dispatch"
+        );
+        assert_eq!(
+            read_settings(other.clone()).await.unwrap().0.data["assistant_mode"],
+            "discuss"
+        );
+        let restored = WorkspaceAgent::open(root.join("metadata.workspace-agent.json")).unwrap();
+        assert_eq!(
+            restored.memory.lock().await.conversations[&origin].mode,
+            AssistantMode::AutoDispatch
+        );
+
+        submit_request(&state, &headers, Some(&project), "progress?").await;
+        assert!(
+            state
+                .workspace_agent
+                .memory
+                .lock()
+                .await
+                .dispatch_tasks
+                .is_empty()
+        );
+        let request_id =
+            submit_request(&state, &headers, Some(&project), "Implement the CSV export").await;
+        tick(&state).await.unwrap();
+        wait_calls(&worker, 1).await;
+        let task_id = {
+            let memory = state.workspace_agent.memory.lock().await;
+            let task = &memory.dispatch_tasks[0];
+            assert_eq!(task.request_id, request_id);
+            assert_eq!(task.conversation_id.as_deref(), Some(origin.as_str()));
+            let ack = memory.chats[&conversations::key(&origin)].last().unwrap();
+            assert!(ack.content.contains("queued the work"));
+            assert!(
+                ack.discussion.is_none(),
+                "no duplicate manual session draft"
+            );
+            task.id.clone()
+        };
+        let _ = set_mode(AssistantMode::Discuss).await.unwrap();
+        submit_request(
+            &state,
+            &headers,
+            Some(&project),
+            "Implement a different export",
+        )
+        .await;
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+        let read_snapshot =
+            |headers| get_snapshot(headers, State(state.clone()), Query(ScopeQuery::default()));
+        let snapshot = read_snapshot(headers.clone()).await.unwrap().0.data;
+        assert_eq!(snapshot["dispatch_tasks"].as_array().unwrap().len(), 1);
+
+        worker.finish.notify_one();
+        reconcile_status(&state, &task_id, Status::AwaitingReview).await;
+        reporting::enqueue(&state).await;
+        wait_return(&state, &request_id, 1).await;
+        let origin_snapshot = read_snapshot(headers).await.unwrap().0.data;
+        let other_snapshot = read_snapshot(other).await.unwrap().0.data;
+        let reply = origin_snapshot["chat"].as_array().unwrap().last().unwrap();
+        assert_eq!(reply["dispatch_request_id"], request_id);
+        assert!(
+            reply["content"]
+                .as_str()
+                .unwrap()
+                .contains("UTF-8 CSV with three columns")
+        );
+        assert!(other_snapshot["chat"].as_array().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn main_conversations_share_memory_and_keep_models_separate_without_starting_work() {
         let (state, _, auth, project, root) = fixture().await;
         let (mock, server) = configure_return_model(&state).await;
         let id_a = uuid::Uuid::new_v4().to_string();
@@ -1650,7 +1947,7 @@ mod tests {
         .await
         .unwrap();
         submit_request(&state, &a, None, "Remember my preference").await;
-        let request_a = submit_request(&state, &a, None, "Work for A").await;
+        submit_request(&state, &a, None, "Work for A").await;
         submit_request(&state, &b, None, "Work for B").await;
         {
             let inputs = mock.inputs.lock().await;
@@ -1660,7 +1957,7 @@ mod tests {
                 context["long_term_memory"][0]["content"],
                 "Prefer concise Chinese replies."
             );
-            assert_eq!(context["dispatch_tasks"][0]["request_id"], request_a);
+            assert!(context["dispatch_tasks"].as_array().unwrap().is_empty());
         }
         let snap_a = get_snapshot(
             a.clone(),
@@ -1684,31 +1981,29 @@ mod tests {
         assert_eq!(snap_a["conversation"]["active_project_id"], project);
         assert_eq!(snap_a["project_context"]["project"]["id"], project);
         assert_eq!(snap_b["chat"][0]["content"], "Work for B");
-        assert_eq!(snap_b["dispatch_tasks"].as_array().unwrap().len(), 2);
-        assert_eq!(snap_b["dispatch_tasks"][0]["conversation_id"], id_a);
+        assert!(snap_b["dispatch_tasks"].as_array().unwrap().is_empty());
+        let queried=chat(b.clone(),State(state.clone()),Query(ScopeQuery::default()),Json(ChatInput {
+            voice_call: false, selected_session_id:None, message:"Read current settings".into(), client_settings:json!([
+                {"key":"external/mcp/default/test/%2Fenabled","label":"MCP enabled","scope":"Bridge","value":true,"editable":true}
+            ]), client_id:None,configuration:None,request_id:None,attachments:vec![],references:vec![]
+        })).await.unwrap().0.data;
+        let last = queried.as_array().unwrap().last().unwrap();
         assert_eq!(
-            snap_b["dispatch_tasks"][0]["model_selection"]["model"],
-            "model-a"
+            last["presentation"]["settings"].as_array().unwrap().len(),
+            2
         );
-        assert_eq!(
-            snap_b["dispatch_tasks"][1]["model_selection"]["model"],
-            "model-b"
+        assert_eq!(last["presentation"]["projects"][0]["id"], project);
+        assert!(last["task_action"].is_null());
+        assert!(!last["content"].as_str().unwrap().contains("analysis"));
+        assert!(
+            state
+                .workspace_agent
+                .memory
+                .lock()
+                .await
+                .task_actions
+                .is_empty()
         );
-        assert_eq!(snap_b["dispatch_tasks"][1]["agent"], "codex");
-        let task_id = snap_b["dispatch_tasks"][0]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let _ = control(
-            b.clone(),
-            State(state.clone()),
-            Path(task_id),
-            Json(Control {
-                action: "pause".into(),
-            }),
-        )
-        .await
-        .unwrap();
         // New chats keep complete persisted history beyond the legacy 40-message window.
         for _ in 0..21 {
             submit_request(&state, &a, None, "progress?").await;
@@ -1754,6 +2049,10 @@ mod tests {
             State(state.clone()),
             Query(scope.clone()),
             Json(ChatInput {
+                voice_call: false,
+                selected_session_id: None,
+                client_settings: Value::Null,
+                client_id: None,
                 references: Vec::new(),
                 configuration: None,
                 request_id: None,
@@ -1770,11 +2069,19 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(
-            apply_change(
+            managed_settings::apply(
                 a.clone(),
                 State(state.clone()),
                 Query(ScopeQuery::default()),
-                Path(proposal_id.clone())
+                Path(proposal_id.clone()),
+                Json(managed_settings::Decision {
+                    prepare: false,
+                    execution_id: None,
+                    confirm: true,
+                    local_results: HashMap::new(),
+                    client_settings: Value::Null,
+                    secret_values: HashMap::new()
+                })
             )
             .await
             .is_err()
@@ -1788,9 +2095,22 @@ mod tests {
                 .scopes
                 .contains_key(&project)
         );
-        let _ = apply_change(a, State(state.clone()), Query(scope), Path(proposal_id))
-            .await
-            .unwrap();
+        let _ = managed_settings::apply(
+            a,
+            State(state.clone()),
+            Query(scope),
+            Path(proposal_id),
+            Json(managed_settings::Decision {
+                prepare: false,
+                execution_id: None,
+                confirm: true,
+                local_results: HashMap::new(),
+                client_settings: Value::Null,
+                secret_values: HashMap::new(),
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             state.workspace_agent.memory.lock().await.scopes[&project].recent_days,
             7
@@ -2016,6 +2336,10 @@ mod tests {
                     State(copied),
                     Query(ScopeQuery::default()),
                     Json(ChatInput {
+                        voice_call: false,
+                        selected_session_id: None,
+                        client_settings: Value::Null,
+                        client_id: None,
                         references: Vec::new(),
                         request_id: Some(id),
                         message: "Hold this request".into(),
@@ -2053,13 +2377,67 @@ mod tests {
             .await
             .unwrap();
             mock.chat_release.notify_one();
-            let _ = pending.await.unwrap();
+            let reply = pending.await.unwrap();
+            if by_conversation {
+                assert!(
+                    state
+                        .workspace_agent
+                        .memory
+                        .lock()
+                        .await
+                        .dispatch_tasks
+                        .is_empty()
+                );
+                assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+                let entry = reply.0.data.as_array().unwrap().last().unwrap().clone();
+                assert_eq!(
+                    entry["discussion"]["configuration"]["selection"]["model"],
+                    "request-model"
+                );
+                let message_id = entry["id"].as_str().unwrap().to_owned();
+                let created = session_research::create_session(
+                    a.clone(),
+                    State(state.clone()),
+                    Query(ScopeQuery::default()),
+                    Path(message_id.clone()),
+                )
+                .await
+                .unwrap()
+                .0
+                .data;
+                let replay = session_research::create_session(
+                    a.clone(),
+                    State(state.clone()),
+                    Query(ScopeQuery::default()),
+                    Path(message_id),
+                )
+                .await
+                .unwrap()
+                .0
+                .data;
+                assert_eq!(created["id"], replay["id"]);
+                assert_eq!(created["agent"], "pi");
+                assert_eq!(created["approval_mode"], "auto");
+                assert_eq!(created["model"], "request-model");
+                wait_calls(&worker, 1).await;
+                assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+                worker.finish.notify_one();
+                server.abort();
+                continue;
+            }
             tick(&state).await.unwrap();
             wait_calls(&worker, 1).await;
             let task = state.workspace_agent.memory.lock().await.dispatch_tasks[0].clone();
             assert_eq!(task.agent, AgentKind::Pi);
             assert_eq!(task.approval_mode, crate::models::ApprovalMode::Auto);
-            assert_eq!(state.find_session(&task.session_id).await.unwrap().approval_mode, crate::models::ApprovalMode::Auto);
+            assert_eq!(
+                state
+                    .find_session(&task.session_id)
+                    .await
+                    .unwrap()
+                    .approval_mode,
+                crate::models::ApprovalMode::Auto
+            );
             assert_eq!(
                 task.model_selection.as_ref().unwrap().model,
                 "request-model"
@@ -2175,6 +2553,10 @@ mod tests {
         let request_id = uuid::Uuid::new_v4().to_string();
         mock.hold_chats.store(true, Ordering::SeqCst);
         let input = ChatInput {
+            voice_call: false,
+            selected_session_id: None,
+            client_settings: Value::Null,
+            client_id: None,
             references: Vec::new(),
             request_id: Some(request_id.clone()),
             message: "Hold this request".into(),
@@ -2200,6 +2582,10 @@ mod tests {
             State(state.clone()),
             Query(ScopeQuery::default()),
             Json(ChatInput {
+                voice_call: false,
+                selected_session_id: None,
+                client_settings: Value::Null,
+                client_id: None,
                 references: Vec::new(),
                 request_id: Some(request_id),
                 message: "Work for B".into(),

@@ -68,6 +68,16 @@ async fn scope(state: &AppState, query: Scope) -> Result<(String, PathBuf), ApiE
     mcp::config_path(&profile).map_err(error)?;
     Ok((profile, std::env::current_dir().map_err(error)?))
 }
+async fn scoped_peer(state: &AppState, query: Scope) -> Result<Arc<mcp::Peer>, ApiError> {
+    let session_id = query.session_id.clone();
+    let (profile, cwd) = scope(state, query).await?;
+    let runtime = state
+        .native_agent_launch_for_session(AgentKind::Codex, session_id.as_deref())
+        .await
+        .map_err(error)?;
+    mcp::peer(&profile, &cwd, runtime).await.map_err(error)
+}
+
 async fn config(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
@@ -145,8 +155,7 @@ async fn load_status(
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     authorize_request(&headers, &state).await?;
     let session_runtime = mcp::session_runtime(query.session_id.as_deref());
-    let (profile, cwd) = scope(&state, query).await?;
-    let peer = mcp::peer(&profile, &cwd).await.map_err(error)?;
+    let peer = scoped_peer(&state, query).await?;
     let thread = peer.thread_id().await.map_err(error)?;
     let mut data = Vec::new();
     let mut cursor = Value::Null;
@@ -195,8 +204,7 @@ async fn rpc(
     ) {
         return Err(error("Unsupported MCP management method"));
     }
-    let (profile, cwd) = scope(&state, query).await?;
-    let peer = mcp::peer(&profile, &cwd).await.map_err(error)?;
+    let peer = scoped_peer(&state, query).await?;
     let mut params = input.params.as_object().cloned().unwrap_or_default();
     if input.method != "config/mcpServer/reload" {
         let thread = peer.thread_id().await.map_err(error)?;
@@ -214,8 +222,7 @@ async fn requests(
     Query(query): Query<Scope>,
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     authorize_request(&headers, &state).await?;
-    let (profile, cwd) = scope(&state, query).await?;
-    let peer = mcp::peer(&profile, &cwd).await.map_err(error)?;
+    let peer = scoped_peer(&state, query).await?;
     Ok(Json(ApiResponse {
         data: peer.snapshot().await,
     }))
@@ -228,10 +235,8 @@ async fn respond(
     Json(input): Json<Value>,
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     authorize_request(&headers, &state).await?;
-    let (profile, cwd) = scope(&state, query).await?;
-    mcp::peer(&profile, &cwd)
-        .await
-        .map_err(error)?
+    scoped_peer(&state, query)
+        .await?
         .respond(&id, input)
         .await
         .map_err(error)?;
@@ -263,10 +268,8 @@ async fn complete_oauth(
     Json(input): Json<OAuthCallback>,
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     authorize_request(&headers, &state).await?;
-    let (profile, cwd) = scope(&state, query).await?;
-    mcp::peer(&profile, &cwd)
-        .await
-        .map_err(error)?
+    scoped_peer(&state, query)
+        .await?
         .complete_oauth(&input.callback_url)
         .await
         .map_err(error)?;

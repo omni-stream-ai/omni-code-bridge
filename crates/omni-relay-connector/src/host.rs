@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 pub const UPSTREAM_CLIENT_ID: &str = "omni-relay-connector";
 const DEFAULT_RELAY: &str = "https://relay.omnistreamai.com";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     relay: String,
@@ -25,7 +25,7 @@ struct Saved {
     #[serde(default)]
     verify_service: bool,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Enrollment {
     id: String,
@@ -179,6 +179,93 @@ impl Host {
     fn status(&self, state: &State) -> Value {
         json!({"relay":state.saved.relay,"name":state.saved.name,"enabled":state.saved.enabled,"service_id":state.saved.service.as_ref().map(|s| &s.id),"connection":state.connector.as_ref().map(ConnectorHandle::status),"login":state.login.as_ref().map(|flow| json!({"user_code":flow.user_code,"verification_uri":flow.verification_uri,"expires_at":flow.expires_at,"interval":flow.interval})),"signed_in":state.saved.session.as_ref().is_some_and(|s| s.expires_at > util::now())})
     }
+    async fn enable_from_session(&self, state: &mut State, body: &[u8]) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            relay: String,
+            name: String,
+            token: String,
+        }
+        let input: Input = serde_json::from_slice(body)
+            .map_err(|_| anyhow::anyhow!("invalid Relay enrollment request"))?;
+        let relay = util::validate_relay_url(&input.relay)?
+            .origin()
+            .ascii_serialization();
+        let name = input.name.trim();
+        ensure!(
+            !name.is_empty() && name.len() <= 100,
+            "invalid service name"
+        );
+        ensure!(
+            input.token.len() == 43
+                && input
+                    .token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)),
+            "invalid Relay session token"
+        );
+
+        let client = RelayClient::new(&relay)?;
+        let mut saved = state.saved.clone();
+        let same_relay = util::validate_relay_url(&saved.relay)?
+            .origin()
+            .ascii_serialization()
+            == relay;
+        let reuse = if let Some(enrollment) = saved.service.as_ref().filter(|_| same_relay) {
+            let result = client.services_with_token(&input.token).await?;
+            let services = result["services"]
+                .as_array()
+                .context("invalid service response")?;
+            services
+                .iter()
+                .any(|service| service["id"].as_str() == Some(&enrollment.id))
+        } else {
+            false
+        };
+        ensure!(
+            !saved.enabled || reuse,
+            "disable this computer's remote access before changing its Relay account"
+        );
+
+        if !reuse {
+            saved.relay = relay;
+            saved.name = name.into();
+            saved.session = None;
+            saved.service = None;
+            let config = client
+                .enroll_with_token(
+                    &input.token,
+                    name,
+                    if self.kind == "omni-code" {
+                        "approval"
+                    } else {
+                        "auto"
+                    },
+                    self.config(&saved),
+                )
+                .await?;
+            saved.service = Some(Enrollment {
+                id: config.service_id,
+                token: config.connector_token,
+            });
+        }
+        saved.enabled = true;
+        saved.verify_service = false;
+        let connector = if state.connector.is_none() {
+            Some(crate::start(self.config(&saved))?)
+        } else {
+            None
+        };
+        self.persist(&saved)?;
+        state.saved = saved;
+        state.login = None;
+        if let Some(connector) = connector {
+            state.connector = Some(connector);
+        }
+        self.enabled.store(true, Ordering::Release);
+        Ok(())
+    }
     /// Authorized host control API. The caller must reject tunneled requests.
     pub async fn request(&self, method: &str, path: &str, body: &[u8]) -> Result<Value> {
         ensure!(body.len() <= 4096, "Relay request too large");
@@ -236,6 +323,9 @@ impl Host {
             ("POST", "/relay/login/cancel") => {
                 state.login = None;
             }
+            ("POST", "/relay/enable/from-session") => {
+                self.enable_from_session(&mut state, body).await?;
+            }
             ("POST", "/relay/enable") => {
                 if state.saved.verify_service {
                     let session = state
@@ -271,7 +361,11 @@ impl Host {
                         .enroll(
                             session,
                             &state.saved.name,
-                            "auto",
+                            if self.kind == "omni-code" {
+                                "approval"
+                            } else {
+                                "auto"
+                            },
                             self.config(&state.saved),
                         )
                         .await?;

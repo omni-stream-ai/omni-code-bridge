@@ -1,13 +1,13 @@
 //! Independent native agent -> HTTP client -> native agent -> HTTP client.
 use super::*;
 
-async fn native_codex(
+fn native_codex_command(
     root: &Path,
     server: &Server,
     model: &str,
     marker: &str,
     resume: Option<&str>,
-) -> String {
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(codex_binary_path());
     command.arg("exec");
     if let Some(id) = resume {
@@ -36,13 +36,23 @@ async fn native_codex(
         "approval_policy=\"never\"",
         marker,
     ]);
+    command
+        .current_dir(root)
+        .env("HANDOFF_FAKE_KEY", "native-key")
+        .kill_on_drop(true);
+    command
+}
+
+async fn native_codex(
+    root: &Path,
+    server: &Server,
+    model: &str,
+    marker: &str,
+    resume: Option<&str>,
+) -> String {
     let output = tokio::time::timeout(
         Duration::from_secs(30),
-        command
-            .current_dir(root)
-            .env("HANDOFF_FAKE_KEY", "native-key")
-            .kill_on_drop(true)
-            .output(),
+        native_codex_command(root, server, model, marker, resume).output(),
     )
     .await
     .unwrap()
@@ -301,6 +311,327 @@ async fn model_api_codex_native_client_handoff() {
         ],
     )
     .await;
+}
+
+#[tokio::test]
+async fn model_api_codex_native_writer_blocks_new_messages() {
+    let Some(root) =
+        isolated("http::handoff::model_api_codex_native_writer_blocks_new_messages").await
+    else {
+        return;
+    };
+    let server = Server::start();
+    let config_path = root.join("codex/config.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, format!("{config}\n[model_providers.native]\nname = \"Native mock\"\nrequest_max_retries = 0\nstream_max_retries = 0\n")).unwrap();
+    server
+        .plan("native-key", json!([{"text":"native baseline"}]))
+        .await;
+    let thread = native_codex(&root, &server, "native-model", "baseline prompt", None).await;
+    let api = Http::start(&root).await;
+    api.configure(json!([provider(
+        "bridge-mock",
+        &server,
+        "bridge-key",
+        "bridge-model",
+        "codex",
+        0
+    )]))
+    .await;
+    snapshot(&api, &thread, &["baseline prompt"]).await;
+    api.json(
+        Method::PATCH,
+        &format!("/v2/sessions/{thread}"),
+        Some(json!({"provider_id":"bridge-mock"})),
+        200,
+    )
+    .await;
+
+    let request_count = server.records().await.len();
+    server
+        .plan(
+            "native-key",
+            json!([{"delay":4.0,"text":"native concurrent reply"}]),
+        )
+        .await;
+    server
+        .plan("bridge-key", json!([{"text":"queued bridge reply"}]))
+        .await;
+    let native = native_codex(
+        &root,
+        &server,
+        "native-model",
+        "native concurrent prompt",
+        Some(&thread),
+    );
+    let attempt = async {
+        seen(&server, request_count + 1).await;
+        let during = snapshot(&api, &thread, &[]).await;
+        assert_eq!(during["session"]["terminal_busy"], true);
+        let response = api.request(Method::POST, &format!("/v2/sessions/{thread}/commands"), Some(json!({
+            "command_id":"native-writer-queue-command", "type":"enqueue", "payload":{
+                "message_id":"native-writer-queued-input", "content":"queued bridge prompt", "input_mode":"text",
+            },
+        }))).await;
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["code"],
+            "terminal_busy"
+        );
+        assert!(
+            snapshot(&api, &thread, &[]).await["queued"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(server.records().await.len(), request_count + 1);
+    };
+    let (native_thread, ()) = tokio::join!(native, attempt);
+    assert_eq!(native_thread, thread);
+    assert_ne!(
+        snapshot(&api, &thread, &[]).await["session"]["terminal_busy"],
+        true
+    );
+    let next = api
+        .turn(&thread, "bridge after terminal", Some("bridge-mock"))
+        .await;
+    api.finished(&thread, &next, "completed").await;
+    let records = server.records().await;
+    assert_eq!(records.len(), request_count + 2);
+    assert_history(
+        records.last().unwrap(),
+        "bridge-model",
+        &["native concurrent reply", "bridge after terminal"],
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_api_codex_can_fork_while_terminal_is_busy() {
+    use std::process::Stdio;
+
+    let Some(root) =
+        isolated("http::handoff::model_api_codex_can_fork_while_terminal_is_busy").await
+    else {
+        return;
+    };
+    let server = Server::start();
+    let config_path = root.join("codex/config.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        format!("{config}\n[model_providers.native]\nname = \"Native mock\"\nrequest_max_retries = 0\nstream_max_retries = 0\n"),
+    ).unwrap();
+    server
+        .plan("native-key", json!([{"text": "original CLI answer"}]))
+        .await;
+    let thread = native_codex(
+        &root,
+        &server,
+        "native-model",
+        "original CLI question",
+        None,
+    )
+    .await;
+    let api = Http::start(&root).await;
+    api.configure(json!([provider(
+        "bridge-mock",
+        &server,
+        "bridge-key",
+        "bridge-model",
+        "codex",
+        0
+    )]))
+    .await;
+    let idle = snapshot(&api, &thread, &["original CLI answer"]).await;
+    assert_ne!(idle["session"]["terminal_busy"], true);
+    let command_path = format!("/v2/sessions/{thread}/commands");
+    let stale_start = json!({
+        "command_id": "stale-client-start", "type": "start",
+        "payload": {"message_id": "stale-client-message", "content": "continue after terminal", "input_mode": "text",
+                    "provider_id": "bridge-mock"},
+    });
+    let response = api
+        .request(
+            Method::GET,
+            &format!("/v2/sessions/{thread}/events?after={}", idle["cursor"]),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let count = server.records().await.len();
+    server
+        .plan(
+            "native-key",
+            json!([{"delay": 60.0, "text": "never returned"}]),
+        )
+        .await;
+    let mut terminal = native_codex_command(
+        &root,
+        &server,
+        "native-model",
+        "interrupted CLI question",
+        Some(&thread),
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    seen(&server, count + 1).await;
+    let home = root.join("codex");
+    let archive = crate::session_store::load_session_catalog_summary();
+    let rollout = archive.session_files.get(&thread).unwrap();
+    assert_eq!(
+        crate::session_store::codex_writer_state(&home, &thread),
+        Some(true)
+    );
+    assert_eq!(
+        crate::session_store::codex_terminal_busy(rollout, &thread),
+        Some(true)
+    );
+
+    // An open subscriber sees occupancy even without queued work or a new snapshot.
+    expect_terminal_activity(response.bytes_stream(), true).await;
+
+    let rejected = api
+        .request(Method::POST, &command_path, Some(stale_start.clone()))
+        .await;
+    assert_eq!(rejected.status(), 409);
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["code"],
+        "terminal_busy"
+    );
+    let source_state = snapshot(&api, &thread, &[]).await;
+    assert!(source_state["queued"].as_array().unwrap().is_empty());
+    assert!(source_state["session"]["active_turn_id"].is_null());
+    let created = api
+        .json(
+            Method::POST,
+            &format!("/v2/sessions/{thread}/fork"),
+            None,
+            201,
+        )
+        .await;
+    let branch = created["id"].as_str().unwrap();
+    assert_ne!(branch, thread);
+    let fork = snapshot(
+        &api,
+        branch,
+        &["original CLI question", "original CLI answer"],
+    )
+    .await;
+    assert_eq!(fork["session"]["forked_from"]["session_id"], thread);
+    assert_ne!(fork["session"]["terminal_busy"], true);
+    assert!(!fork.to_string().contains("interrupted CLI question"));
+    assert_eq!(
+        crate::session_store::codex_writer_state(&home, &thread),
+        Some(true)
+    );
+
+    server
+        .plan(
+            "bridge-key",
+            json!([{"text": "branch continuation answer"}]),
+        )
+        .await;
+    let next = api
+        .turn(branch, "only on the branch", Some("bridge-mock"))
+        .await;
+    api.finished(branch, &next, "completed").await;
+    assert_history(
+        server.records().await.last().unwrap(),
+        "bridge-model",
+        &[
+            "original CLI question",
+            "original CLI answer",
+            "only on the branch",
+        ],
+    );
+    assert!(
+        !snapshot(&api, &thread, &[])
+            .await
+            .to_string()
+            .contains("only on the branch")
+    );
+
+    let busy = snapshot(&api, &thread, &[]).await;
+    let response = api
+        .request(
+            Method::GET,
+            &format!("/v2/sessions/{thread}/events?after={}", busy["cursor"]),
+            None,
+        )
+        .await;
+    terminal.kill().await.unwrap();
+    assert_eq!(
+        crate::session_store::codex_writer_state(&home, &thread),
+        Some(false)
+    );
+    assert_eq!(
+        crate::session_store::codex_terminal_busy(rollout, &thread),
+        Some(true)
+    );
+    expect_terminal_activity(response.bytes_stream(), false).await;
+
+    server
+        .plan(
+            "bridge-key",
+            json!([{"text": "client continuation answer"}]),
+        )
+        .await;
+    let accepted = api
+        .json(Method::POST, &command_path, Some(stale_start), 202)
+        .await;
+    api.finished(
+        &thread,
+        &json!({"turn_id": accepted["turn"]["id"]}),
+        "completed",
+    )
+    .await;
+    snapshot(
+        &api,
+        &thread,
+        &["original CLI answer", "client continuation answer"],
+    )
+    .await;
+    assert_eq!(server.records().await.len(), count + 3);
+}
+
+async fn expect_terminal_activity<B: AsRef<[u8]>>(
+    stream: impl futures_util::Stream<Item = Result<B, reqwest::Error>>,
+    busy: bool,
+) {
+    tokio::pin!(stream);
+    let mut observed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut buffer = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            buffer.extend_from_slice(chunk.unwrap().as_ref());
+            while let Some(end) = buffer.windows(2).position(|bytes| bytes == b"\n\n") {
+                let frame = buffer.drain(..end + 2).collect::<Vec<_>>();
+                for line in String::from_utf8_lossy(&frame).lines() {
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        let event: Value = serde_json::from_str(data).unwrap();
+                        observed.push((
+                            event["event_type"].clone(),
+                            event["payload"]["session"]["terminal_busy"].clone(),
+                        ));
+                        if event["event_type"] == "session.terminal_activity"
+                            && event["payload"]["session"]["terminal_busy"]
+                                .as_bool()
+                                .unwrap_or(false)
+                                == busy
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        panic!("terminal activity stream closed");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("terminal occupancy {busy} was not published: {observed:?}"));
 }
 
 async fn assert_single_codex_session(api: &Http, id: &str) {

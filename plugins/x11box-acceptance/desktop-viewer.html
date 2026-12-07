@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
@@ -9,9 +9,13 @@
     * { box-sizing: border-box; }
     html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #101720; color: #f4f6fa; font: 14px system-ui, sans-serif; }
     body { display: flex; flex-direction: column; }
-    nav { display: flex; flex-shrink: 0; gap: 4px; padding: 4px; background: #202936; align-items: center; flex-wrap: wrap; }
-    button { border: 0; border-radius: 5px; min-height: 40px; padding: 0 10px; background: #344154; color: inherit; font: inherit; cursor: pointer; }
-    button[aria-pressed="true"] { background: #2463b4; }
+    nav { display: flex; flex-shrink: 0; gap: 6px; padding: 6px 10px; border-bottom: 1px solid #344656; background: #182431; align-items: center; flex-wrap: wrap; }
+    button { border: 0; border-radius: 9px; min-height: 40px; padding: 0 10px; background: #344154; color: inherit; font: inherit; cursor: pointer; }
+    button[aria-pressed="true"] { background: #16685f; }
+    button:focus-visible, summary:focus-visible { outline: 2px solid #84ded0; outline-offset: 2px; }
+    button:disabled { opacity: .45; cursor: default; }
+    #zoom-controls { display: flex; align-items: center; margin-left: auto; }
+    #zoom-controls button { min-width: 36px; font-size: 18px; }
     #zoom { margin-left: auto; font-variant-numeric: tabular-nums; padding: 0 8px; }
     #viewport { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; position: relative; }
     #stage { position: relative; }
@@ -21,6 +25,8 @@
     #keys { display: none; gap: 4px; overflow-x: auto; padding: 4px; flex-shrink: 0; }
     #keys.active { display: flex; }
     #keys button { flex-shrink: 0; }
+    #connection::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #edbd72; margin-right: 7px; }
+    #connection.connected::before { background: #7bd6bf; }
     #connection { padding: 4px 8px; font-size: 12px; }
     #gesture-help { padding: 4px 8px; font-size: 12px; color: #c2ccd8; }
   </style>
@@ -29,7 +35,11 @@
   <nav aria-label="Desktop view">
     <button id="fit" aria-pressed="true">Fit</button>
     <button id="keyboard" aria-pressed="false">Keyboard</button>
-    <output id="zoom" aria-live="polite"></output>
+    <div id="zoom-controls">
+      <button id="smaller" aria-label="Zoom out">−</button>
+      <output id="zoom"></output>
+      <button id="larger" aria-label="Zoom in">+</button>
+    </div>
   </nav>
   <output id="connection" role="status" aria-live="polite"></output>
   <div id="keys" aria-label="Remote keys"></div>
@@ -82,6 +92,23 @@
         input.placeholder = '输入文字，发送到远程桌面';
         input.setAttribute('aria-label', '手机键盘输入');
       }
+      const smaller = document.getElementById('smaller');
+      const larger = document.getElementById('larger');
+      if (chinese) {
+        smaller.setAttribute('aria-label', '缩小');
+        larger.setAttribute('aria-label', '放大');
+      }
+      function minimumScale() {
+        return Math.min(1, viewport.clientWidth / width, viewport.clientHeight / height);
+      }
+      function stepZoom(factor) {
+        stopCoast();
+        fitting = false;
+        manualScale = Math.max(minimumScale(), Math.min(3, displayScale * factor));
+        layout();
+      }
+      smaller.onclick = () => stepZoom(0.8);
+      larger.onclick = () => stepZoom(1.25);
       function layout() {
         // The iframe keeps the acceptance resolution. Browser hit testing maps
         // touches through the CSS transform into the original Xpra coordinates.
@@ -90,6 +117,8 @@
         const center = [(viewport.scrollLeft + viewport.clientWidth / 2) / oldScale,
           (viewport.scrollTop + viewport.clientHeight / 2) / oldScale];
         displayScale = scale;
+        smaller.disabled = scale <= minimumScale();
+        larger.disabled = scale >= 3;
         frame.style.width = width + 'px';
         frame.style.height = height + 'px';
         frame.style.transform = 'scale(' + scale + ')';
@@ -227,12 +256,15 @@
       document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
       window.addEventListener('pagehide', releaseAll);
       window.addEventListener('blur', () => { setTimeout(() => { if (!document.hasFocus()) releaseAll(); }, 0); });
-      let wasConnected = false;
+      const connection = document.getElementById('connection');
+      let wasConnected;
       setInterval(() => {
         const client = frame.contentWindow?.client;
         const connected = !!client?.connected;
         if (connected) bridgeClipboard(client);
-        document.getElementById('connection').textContent = chinese
+        if (connected === wasConnected) return;
+        connection.classList.toggle('connected', connected);
+        connection.textContent = chinese
           ? (connected ? '已连接' : '连接中／等待自动重连…')
           : (connected ? 'Connected' : 'Connecting / waiting to reconnect…');
         if (wasConnected && !connected) releaseAll();

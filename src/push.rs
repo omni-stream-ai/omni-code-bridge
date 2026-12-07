@@ -43,6 +43,13 @@ impl PushService {
         }
 
         for device in devices {
+            if device
+                .disabled_notifications
+                .iter()
+                .any(|kind| kind == "reply")
+            {
+                continue;
+            }
             let is_xiaomi = device
                 .manufacturer
                 .as_deref()
@@ -95,12 +102,46 @@ impl PushService {
         };
 
         for device in devices {
+            if device
+                .disabled_notifications
+                .iter()
+                .any(|kind| kind == "approval")
+            {
+                continue;
+            }
             if let Err(error) = self
                 .send_fcm_notification(&session, "需要审批", &body, "approval_request", &device)
                 .await
             {
                 eprintln!(
                     "FCM approval push failed for client {}: {error:?}",
+                    device.client_id
+                );
+            }
+        }
+    }
+
+    pub async fn send_session_alert(
+        &self,
+        session: SessionSummary,
+        kind: &str,
+        title: &str,
+        devices: Vec<PushDeviceRegistration>,
+    ) {
+        for device in devices {
+            if device
+                .disabled_notifications
+                .iter()
+                .any(|item| item == kind)
+            {
+                continue;
+            }
+            if let Err(error) = self
+                .send_fcm_notification(&session, title, &session.title, kind, &device)
+                .await
+            {
+                eprintln!(
+                    "FCM session alert failed for client {}: {error:?}",
                     device.client_id
                 );
             }
@@ -119,10 +160,25 @@ impl PushService {
         let config = self.fcm.as_ref().context("fcm is not configured")?;
         let access_token = self.fcm_access_token().await?;
 
-        let payload_json = serde_json::json!({
-            "session": session,
-        })
-        .to_string();
+        let mut payload = if matches!(notification_type, "input" | "failure") {
+            serde_json::json!({
+                "session": {
+                    "id": session.id,
+                    "project_id": session.project_id,
+                    "title": session.title,
+                    "agent": session.agent,
+                    "status": session.status,
+                    "updated_at": session.updated_at,
+                    "unread_count": session.unread_count,
+                },
+            })
+        } else {
+            serde_json::json!({ "session": session })
+        };
+        if let Some(target) = &device.bridge_target {
+            payload["bridge_target"] = serde_json::json!(target);
+        }
+        let payload_json = payload.to_string();
 
         let notification_tag = if notification_type == "approval_request" {
             format!(
@@ -134,9 +190,16 @@ impl PushService {
                     .map(|request| request.request_id.as_str())
                     .unwrap_or_default()
             )
-        } else {
+        } else if notification_type == "assistant_reply" {
             session.id.clone()
+        } else {
+            format!("{}::{notification_type}", session.id)
         };
+        let (android_notification, aps) = notification_delivery_options(
+            device.notification_sound_mode.as_deref(),
+            notification_type,
+            &notification_tag,
+        );
 
         self.client
             .post(format!(
@@ -159,18 +222,13 @@ impl PushService {
                     "android": {
                         "collapse_key": session.id,
                         "priority": "high",
-                        "notification": {
-                            "channel_id": "omni_code_replies",
-                            "tag": notification_tag,
-                            "click_action": "FLUTTER_NOTIFICATION_CLICK",
-                            "default_sound": true,
-                            "default_vibrate_timings": true,
-                        }
+                        "notification": android_notification,
                     },
                     "apns": {
                         "headers": {
                             "apns-collapse-id": session.id,
-                        }
+                        },
+                        "payload": {"aps": aps},
                     }
                 }
             }))
@@ -195,10 +253,19 @@ impl PushService {
             .xiaomi
             .as_ref()
             .context("xiaomi push is not configured")?;
-        let payload_json = serde_json::json!({
+        let mut payload = serde_json::json!({
             "session": session,
-        })
-        .to_string();
+        });
+        if let Some(target) = &device.bridge_target {
+            payload["bridge_target"] = serde_json::json!(target);
+        }
+        let payload_json = payload.to_string();
+        let notify_type =
+            if plays_sound(device.notification_sound_mode.as_deref(), "assistant_reply") {
+                "1"
+            } else {
+                "0"
+            };
 
         self.client
             .post("https://api.xmpush.xiaomi.com/v3/message/regid")
@@ -209,7 +276,7 @@ impl PushService {
                 ("description", body.to_string()),
                 ("payload", payload_json),
                 ("restricted_package_name", config.package_name.clone()),
-                ("notify_type", "1".to_string()),
+                ("notify_type", notify_type.to_string()),
                 ("pass_through", "0".to_string()),
                 ("extra.notify_foreground", "1".to_string()),
             ]))
@@ -343,4 +410,73 @@ struct FcmJwtClaims {
 struct FcmAccessTokenResponse {
     access_token: String,
     expires_in: u64,
+}
+
+fn plays_sound(mode: Option<&str>, kind: &str) -> bool {
+    match mode {
+        Some("muted") => false,
+        Some("importantOnly") => kind != "assistant_reply",
+        _ => true,
+    }
+}
+
+fn notification_delivery_options(
+    mode: Option<&str>,
+    kind: &str,
+    tag: &str,
+) -> (serde_json::Value, serde_json::Value) {
+    let play_sound = plays_sound(mode, kind);
+    let channel = if play_sound {
+        "omni_code_replies_v2"
+    } else {
+        "omni_code_replies_silent_v2"
+    };
+    let android = serde_json::json!({
+        "channel_id": channel,
+        "tag": tag,
+        "click_action": "FLUTTER_NOTIFICATION_CLICK",
+        "default_sound": play_sound,
+        "default_vibrate_timings": play_sound,
+    });
+    let aps = if play_sound {
+        serde_json::json!({"sound": "default"})
+    } else {
+        serde_json::json!({})
+    };
+    (android, aps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::notification_delivery_options;
+
+    #[test]
+    fn push_sound_options_match_the_device_preference() {
+        for (mode, kind, audible) in [
+            (None, "assistant_reply", true),
+            (Some("all"), "assistant_reply", true),
+            (Some("importantOnly"), "assistant_reply", false),
+            (Some("importantOnly"), "approval_request", true),
+            (Some("importantOnly"), "input", true),
+            (Some("importantOnly"), "failure", true),
+            (Some("muted"), "approval_request", false),
+        ] {
+            let (android, aps) = notification_delivery_options(mode, kind, "session-1");
+            assert_eq!(android["tag"], "session-1");
+            assert_eq!(android["default_sound"], audible);
+            assert_eq!(android["default_vibrate_timings"], audible);
+            assert_eq!(
+                android["channel_id"],
+                if audible {
+                    "omni_code_replies_v2"
+                } else {
+                    "omni_code_replies_silent_v2"
+                }
+            );
+            assert_eq!(
+                aps.get("sound").and_then(|sound| sound.as_str()),
+                audible.then_some("default")
+            );
+        }
+    }
 }

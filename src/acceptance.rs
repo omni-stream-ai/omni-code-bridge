@@ -970,14 +970,9 @@ impl AcceptanceStore {
             // Publish failure before cleanup, which can take a minute.
             drop(run);
             if cleanup {
-                let _ = store
-                    .runtime
-                    .docker(&["rm", "--force", &container_name(&id)], 30)
-                    .await;
-                let _ = store
-                    .runtime
-                    .docker(&["network", "rm", &container_name(&id)], 30)
-                    .await;
+                if let Err(error) = store.remove_run_resources(&container_name(&id)).await {
+                    eprintln!("acceptance startup cleanup {id}: {error:#}");
+                }
             }
             if automate {
                 if let Some(state) = state {
@@ -2118,37 +2113,57 @@ tail -c 6000 "$state/start-app.log" 2>/dev/null || true"#,
         }
     }
 
-    async fn start_container(&self, run: &AcceptanceRun, archive: &Path) -> Result<u16> {
-        let name = container_name(&run.id);
-        // A crash can leave this run's partially created desktop/network behind.
-        // Only resources carrying Bridge's ownership label may be replaced.
+    async fn remove_run_resources(&self, name: &str) -> Result<()> {
+        // Inspect once and remove by immutable ID. A same-name replacement
+        // created between these calls must never be removed.
         for (kind, template) in [
             (
                 "container",
-                r#"{{ index .Config.Labels "ai.omnistream.acceptance" }}"#,
+                r#"{{.Id}} {{ index .Config.Labels "ai.omnistream.acceptance" }}"#,
             ),
             (
                 "network",
-                r#"{{ index .Labels "ai.omnistream.acceptance" }}"#,
+                r#"{{.Id}} {{ index .Labels "ai.omnistream.acceptance" }}"#,
             ),
         ] {
-            if let Ok(label) = self
+            let missing = |error: &anyhow::Error| {
+                let message = error.to_string();
+                message.contains("No such container:")
+                    || message.contains(&format!("network {name} not found"))
+            };
+            let resource = match self
                 .runtime
-                .docker(&[kind, "inspect", "--format", template, &name], 10)
+                .docker(&[kind, "inspect", "--format", template, name], 10)
                 .await
             {
-                if label.trim() == "run" {
-                    if kind == "container" {
-                        self.runtime.docker(&["rm", "--force", &name], 30).await?;
-                    } else {
-                        self.runtime.docker(&["network", "rm", &name], 30).await?;
-                    }
-                } else if !label.trim().is_empty() {
-                    bail!("拒绝替换不属于本次验收的 {kind}：{name}");
+                Ok(value) => value,
+                Err(error) if missing(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let Some((id, "run")) = resource.trim().split_once(' ') else {
+                continue;
+            };
+            let args: &[&str] = if kind == "container" {
+                &["rm", "--force", "--volumes", id]
+            } else {
+                &["network", "rm", id]
+            };
+            if let Err(error) = self.runtime.docker(args, 30).await {
+                if !missing(&error)
+                    && !error
+                        .to_string()
+                        .contains(&format!("network {id} not found"))
+                {
+                    return Err(error);
                 }
             }
         }
+        Ok(())
+    }
 
+    async fn start_container(&self, run: &AcceptanceRun, archive: &Path) -> Result<u16> {
+        let name = container_name(&run.id);
+        self.remove_run_resources(&name).await?;
         self.runtime
             .docker(
                 &[
@@ -2161,11 +2176,15 @@ tail -c 6000 "$state/start-app.log" 2>/dev/null || true"#,
                 30,
             )
             .await?;
+        // Give maintenance time to collect the recording at expiry. Docker
+        // still releases the desktop if the bridge stays offline.
+        let lifetime = (run.expires_at - Utc::now()).num_seconds().max(0) + 600;
         self.runtime
             .docker(
                 &[
                     "run",
                     "--detach",
+                    "--rm",
                     "--name",
                     &name,
                     "--label",
@@ -2181,8 +2200,11 @@ tail -c 6000 "$state/start-app.log" 2>/dev/null || true"#,
                     "127.0.0.1::14500",
                     "--network",
                     &name,
-                    "--entrypoint=x11box",
+                    "--entrypoint=timeout",
                     &run.image_id,
+                    "--kill-after=5s",
+                    &format!("{lifetime}s"),
+                    "x11box",
                     "agent",
                     "serve",
                     "--listen",
@@ -2676,17 +2698,7 @@ tail -c 6000 "$state/start-app.log" 2>/dev/null || true"#,
         } else {
             Ok(())
         };
-        let removed = self.runtime.docker(&["rm", "--force", &name], 30).await;
-        let network_removed = self.runtime.docker(&["network", "rm", &name], 30).await;
-        // Missing containers are already cleaned up; distinguish daemon failures.
-        let removal_error = removed
-            .err()
-            .filter(|e| !e.to_string().contains("No such container"))
-            .or_else(|| {
-                network_removed
-                    .err()
-                    .filter(|e| !e.to_string().contains("not found"))
-            });
+        let removal_error = self.remove_run_resources(&name).await.err();
         let cleanup_complete = removal_error.is_none();
         run.phase = if failed || !cleanup_complete {
             RunPhase::Failed

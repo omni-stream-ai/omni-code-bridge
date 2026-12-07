@@ -4,7 +4,9 @@ Bridge embeds the vendored omni-relay-connector Rust crate. Once enabled, the se
 
 ## Setup
 
-Configure Relay through an already authorized direct client in Settings, or before starting a headless server:
+In the desktop app, open Remote connection from Home, sign in to Relay, and enable remote access for this computer. The app gives Bridge its current Relay session over an owner-authorized loopback request. Bridge uses the session to register the service or verify ownership of a saved service and persists the separate connector credential.
+
+Configure a headless server before starting it:
 
 ~~~sh
 omni-code-bridge relay login
@@ -21,7 +23,15 @@ omni-code-bridge relay disable
 
 Open the displayed verification page and approve the public device code using your own account. Private pairing capabilities and tokens never appear in CLI arguments or status output. CLI changes require a restart of an already running Bridge; the authorized direct client control API changes the running connector immediately.
 
-GET /relay/status and /relay/clients, and POST /relay/login/start, /relay/login/poll, /relay/login/cancel, /relay/enable, /relay/disable and /relay/manage form the host control API. It uses the direct Bridge client authorization. Both /relay/* and /client-auth/* are denied to the reserved Connector principal, including otherwise public authorization registration routes. Provider management forwards the service's own Connector credential, never a mobile device credential or Relay administrator credential.
+Device approval and policy changes require access to the host OS account; a direct Bridge grant is not sufficient. The desktop app runs the same local commands as a headless owner. Read the service ID from `omni-code-bridge relay status`, then use:
+
+~~~sh
+omni-code-bridge relay clients SERVICE
+omni-code-bridge relay manage SERVICE approve CLIENT
+omni-code-bridge relay manage SERVICE policy approval
+~~~
+
+The CLI rejects a stale service ID before contacting the provider. New Omni Code services enroll with `approval`; the owner can explicitly select `auto`. Existing policies are not overwritten. HTTP `/relay/clients` and `/relay/manage` are denied, including for approved devices. The status, login, enable and disable routes still use the direct Bridge authorization. All `/relay/*` and `/client-auth/*` routes are denied to the connector principal. Provider management uses the service's connector credential, not the mobile device token.
 
 Bridge registers kind omni-code and targets its actual HTTP port on 127.0.0.1. The injected upstream identity is generated at startup, checked using a digest and discarded at exit. Remote devices are individually authorized and revoked by Relay; Bridge sees the dedicated Connector identity. Browser Origin is checked by Relay, while the connector supplies a native upstream request without browser cookies or Origin. Direct Bridge clients keep their existing authorization.
 
@@ -31,7 +41,7 @@ Private host state lives beside the resolved Bridge settings file in relay/relay
 
 OMNI_CODE_HOME overrides Bridge's default ~/.omni-code data directory, including settings, authorization records, ACP secrets, device registrations, session runtime and metadata. OMNI_CODE_SETTINGS_PATH still overrides the settings file independently. Agent CLI configuration and login directories are separate; do not change them to enable Relay.
 
-The crate is vendored because the Relay repository is currently private and the package is not published. Public product builds must not require private repository credentials. source.json records the content hashes; update copies from the canonical omni-relay scripts/sync-connectors.mjs script and verify with --check. Keep all copies identical.
+The crate is vendored because the Relay repository is private and the package is not published. Public product builds must not require private repository credentials. `source.json` records the upstream baseline. The vendored copy includes Omni Code's approval default and the desktop session enrollment flow. Retain those behaviors when syncing the connector.
 
 ## Verification
 

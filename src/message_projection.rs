@@ -21,6 +21,10 @@ impl MessageProjection {
     pub fn normalize_provider(session_id: &str, messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         let mut messages = normalize_session(messages, session_id);
         sort_messages(&mut messages);
+        let mut user_ids = HashSet::new();
+        messages.retain(|message| {
+            message.role != MessageRole::User || user_ids.insert(message.id.clone())
+        });
         messages
     }
 }
@@ -39,23 +43,51 @@ fn merge_canonical_messages(
     provider_messages: Vec<ChatMessage>,
     bridge_messages: Vec<ChatMessage>,
 ) -> Vec<ChatMessage> {
+    if bridge_messages.is_empty() {
+        let mut messages = provider_messages;
+        sort_messages(&mut messages);
+        return messages;
+    }
     let provider_context = provider_messages.clone();
     let mut merged = provider_messages;
     let bridge_context = bridge_messages.clone();
+    let bridge_user_ids = bridge_context
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .map(|message| message.id.as_str())
+        .collect::<HashSet<_>>();
     let mut matched_provider_user_ids = HashSet::new();
     let mut matched_user_ids = HashMap::new();
     let mut seen_ids = merged
         .iter()
         .map(|message| message.id.clone())
         .collect::<HashSet<_>>();
+    let mut first_index_by_id = HashMap::new();
+    for (index, message) in merged.iter().enumerate() {
+        first_index_by_id.entry(message.id.clone()).or_insert(index);
+    }
 
     for bridge_message in bridge_messages {
-        if let Some(existing) = merged
-            .iter_mut()
-            .find(|message| message.id == bridge_message.id)
-        {
-            if should_replace_same_id(existing, &bridge_message) {
+        if let Some(&index) = first_index_by_id.get(&bridge_message.id) {
+            let existing = &mut merged[index];
+            if existing.role == MessageRole::User && bridge_message.role == MessageRole::User {
+                matched_provider_user_ids.insert(existing.id.clone());
+                matched_user_ids.insert(existing.id.clone(), bridge_message.id.clone());
+                *existing = merge_equivalent_message(existing, &bridge_message);
+            } else if existing.assistant_phase.is_none()
+                && should_replace_same_id(existing, &bridge_message)
+            {
                 *existing = bridge_message;
+            }
+            continue;
+        }
+
+        // System activity has no content-based equivalence. Comparing its
+        // tool output against every archived message is especially expensive.
+        if bridge_message.role == MessageRole::System {
+            if seen_ids.insert(bridge_message.id.clone()) {
+                first_index_by_id.insert(bridge_message.id.clone(), merged.len());
+                merged.push(bridge_message);
             }
             continue;
         }
@@ -67,6 +99,7 @@ fn merge_canonical_messages(
                     .enumerate()
                     .filter(|(_, message)| {
                         !matched_provider_user_ids.contains(&message.id)
+                            && !bridge_user_ids.contains(message.id.as_str())
                             && messages_are_equivalent(message, &bridge_message)
                     })
                     .min_by_key(|(_, message)| {
@@ -79,42 +112,66 @@ fn merge_canonical_messages(
                     .map(|(index, _)| index)
             })
             .flatten();
-        if let Some(existing_index) = equivalent_user_index.or_else(|| {
-            merged.iter().position(|message| {
-                messages_are_equivalent_in_context(
-                    message,
-                    &bridge_message,
-                    &merged,
-                    &bridge_context,
-                ) || assistant_messages_belong_to_matched_users(
-                    message,
-                    &bridge_message,
-                    &provider_context,
-                    &bridge_context,
-                    &matched_user_ids,
-                ) || is_empty_assistant_placeholder_for_same_turn(
-                    message,
-                    &bridge_message,
-                    &merged,
-                    &bridge_context,
-                ) || is_final_assistant_reply_for_same_turn(
-                    message,
-                    &bridge_message,
-                    &merged,
-                    &bridge_context,
-                )
-            })
-        }) {
+        let matched_assistant_index = || {
+            (bridge_message.role == MessageRole::Assistant)
+                .then(|| {
+                    merged.iter().position(|message| {
+                        assistant_messages_belong_to_matched_users(
+                            message,
+                            &bridge_message,
+                            &provider_context,
+                            &bridge_context,
+                            &matched_user_ids,
+                        )
+                    })
+                })
+                .flatten()
+        };
+        let existing_index = equivalent_user_index
+            .or_else(matched_assistant_index)
+            .or_else(|| {
+                merged.iter().position(|message| {
+                    messages_are_equivalent_in_context(
+                        message,
+                        &bridge_message,
+                        &merged,
+                        &bridge_context,
+                    ) || is_empty_assistant_placeholder_for_same_turn(
+                        message,
+                        &bridge_message,
+                        &merged,
+                        &bridge_context,
+                    ) || is_final_assistant_reply_for_same_turn(
+                        message,
+                        &bridge_message,
+                        &merged,
+                        &bridge_context,
+                    )
+                })
+            });
+        if let Some(existing_index) = existing_index {
             let existing = &mut merged[existing_index];
             if bridge_message.role == MessageRole::User {
                 matched_provider_user_ids.insert(existing.id.clone());
                 matched_user_ids.insert(existing.id.clone(), bridge_message.id.clone());
             }
+            let old_id = existing.id.clone();
             *existing = merge_equivalent_message(existing, &bridge_message);
+            first_index_by_id.insert(existing.id.clone(), existing_index);
+            if first_index_by_id.get(&old_id) == Some(&existing_index) {
+                first_index_by_id.remove(&old_id);
+                if let Some(offset) = merged[existing_index + 1..]
+                    .iter()
+                    .position(|message| message.id == old_id)
+                {
+                    first_index_by_id.insert(old_id, existing_index + 1 + offset);
+                }
+            }
             continue;
         }
 
         if seen_ids.insert(bridge_message.id.clone()) {
+            first_index_by_id.insert(bridge_message.id.clone(), merged.len());
             merged.push(bridge_message);
         }
     }
@@ -132,6 +189,8 @@ fn assistant_messages_belong_to_matched_users(
 ) -> bool {
     if provider_message.role != MessageRole::Assistant
         || bridge_message.role != MessageRole::Assistant
+        || matches!((provider_message.assistant_phase, bridge_message.assistant_phase),
+            (Some(provider), Some(bridge)) if provider != bridge)
     {
         return false;
     }
@@ -164,6 +223,7 @@ fn is_empty_assistant_placeholder_for_same_turn(
         || provider_message.session_id != bridge_message.session_id
         || !bridge_message.content.trim().is_empty()
         || provider_message.content.trim().is_empty()
+        || provider_message.assistant_phase == Some(crate::models::AssistantPhase::Commentary)
     {
         return false;
     }
@@ -191,6 +251,8 @@ fn is_final_assistant_reply_for_same_turn(
         || provider_message.session_id != bridge_message.session_id
         || provider_message.content.trim().is_empty()
         || bridge_message.content.trim().is_empty()
+        || provider_message.assistant_phase == Some(crate::models::AssistantPhase::Commentary)
+        || bridge_message.assistant_phase == Some(crate::models::AssistantPhase::Commentary)
         || !is_last_assistant_in_turn(provider_context, provider_message)
         || !is_last_assistant_in_turn(bridge_context, bridge_message)
     {
@@ -215,6 +277,7 @@ fn is_last_assistant_in_turn(messages: &[ChatMessage], target: &ChatMessage) -> 
     };
     messages[index + 1..]
         .iter()
+        .take_while(|message| message.role != MessageRole::User)
         .all(|message| message.role == MessageRole::System || message.role == MessageRole::User)
 }
 
@@ -223,12 +286,23 @@ fn should_replace_same_id(existing: &ChatMessage, incoming: &ChatMessage) -> boo
 }
 
 fn merge_equivalent_message(existing: &ChatMessage, incoming: &ChatMessage) -> ChatMessage {
+    if existing.assistant_phase.is_some() {
+        return ChatMessage {
+            // Keep the bridge reply addressable while its turn is still live.
+            id: incoming.id.clone(),
+            ..existing.clone()
+        };
+    }
+    if incoming.assistant_phase.is_some() {
+        return incoming.clone();
+    }
     let content = if incoming.content.len() >= existing.content.len() {
         incoming.content.clone()
     } else {
         existing.content.clone()
     };
     ChatMessage {
+        assistant_phase: None,
         id: incoming.id.clone(),
         session_id: incoming.session_id.clone(),
         role: incoming.role.clone(),
@@ -242,26 +316,26 @@ fn messages_are_equivalent(a: &ChatMessage, b: &ChatMessage) -> bool {
         return false;
     }
 
-    let a_content = a.content.trim();
-    let b_content = b.content.trim();
-    if a_content.is_empty() || b_content.is_empty() {
-        return false;
-    }
-    if !contents_are_equivalent(&a.role, a_content, b_content) {
-        return false;
-    }
-
     let window_seconds = match a.role {
         MessageRole::User => EQUIVALENT_USER_MESSAGE_WINDOW_SECONDS,
         MessageRole::Assistant => EQUIVALENT_ASSISTANT_MESSAGE_WINDOW_SECONDS,
         MessageRole::System => return false,
     };
-
-    a.created_at
+    if a.created_at
         .signed_duration_since(b.created_at)
         .num_seconds()
         .abs()
-        <= window_seconds
+        > window_seconds
+    {
+        return false;
+    }
+
+    let a_content = a.content.trim();
+    let b_content = b.content.trim();
+    if a_content.is_empty() || b_content.is_empty() {
+        return false;
+    }
+    contents_are_equivalent(&a.role, a_content, b_content)
 }
 
 fn messages_are_equivalent_in_context(
@@ -270,6 +344,11 @@ fn messages_are_equivalent_in_context(
     provider_context: &[ChatMessage],
     bridge_context: &[ChatMessage],
 ) -> bool {
+    if matches!((provider_message.assistant_phase, bridge_message.assistant_phase),
+        (Some(provider), Some(bridge)) if provider != bridge)
+    {
+        return false;
+    }
     if messages_are_equivalent(provider_message, bridge_message) {
         if provider_message.role == MessageRole::User {
             return false;
@@ -371,6 +450,33 @@ mod tests {
 
     use super::MessageProjection;
     use crate::models::{ChatMessage, MessageRole};
+
+    #[test]
+    fn provider_retry_copies_share_one_user_id_but_real_repeats_do_not() {
+        let now = Utc::now();
+        let messages = ["input-1", "input-1", "input-2"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                message(
+                    id,
+                    "provider",
+                    MessageRole::User,
+                    "continue",
+                    now + chrono::TimeDelta::seconds(index as i64),
+                )
+            })
+            .collect();
+        let messages = MessageProjection::normalize_provider("bridge", messages);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["input-1", "input-2"]
+        );
+        assert_eq!(messages[0].created_at, now);
+    }
 
     #[test]
     fn projection_normalizes_provider_session_ids() {
@@ -814,6 +920,7 @@ mod tests {
         created_at: chrono::DateTime<Utc>,
     ) -> ChatMessage {
         ChatMessage {
+            assistant_phase: None,
             id: id.to_string(),
             session_id: session_id.to_string(),
             role,

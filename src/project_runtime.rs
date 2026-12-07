@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -120,6 +121,21 @@ pub struct Overview {
     pub runtimes: Vec<Runtime>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct RuntimeGroup {
+    project_id: String,
+    project_name: String,
+    runtimes: Vec<RuntimeSummary>,
+}
+
+#[derive(Serialize)]
+struct RuntimeSummary {
+    directory: String,
+    name: String,
+    phase: Phase,
+    location: Location,
+}
+
 pub struct ProjectRuntimeStore {
     root: PathBuf,
     entries: Mutex<HashMap<String, Arc<Mutex<Entry>>>>,
@@ -208,38 +224,51 @@ impl ProjectRuntimeStore {
         )
     }
     pub fn targets(&self, state: &AppState, project: &ProjectSummary) -> Result<Vec<BuildTarget>> {
+        let detection = detect(Path::new(&project.root_path));
+        let mut targets = self.saved_targets(state, project)?;
+        let preferences = self.preferences(&project.id)?;
+        for candidate in detection.candidates {
+            if preferences.excluded.contains(&candidate.directory) {
+                continue;
+            }
+            let target = targets
+                .entry(candidate.directory.clone())
+                .or_insert_with(|| BuildTarget {
+                    directory: candidate.directory,
+                    ..Default::default()
+                });
+            target
+                .configuration
+                .fill_missing_from(&candidate.configuration);
+        }
+        Ok(targets.into_values().collect())
+    }
+
+    fn saved_targets(
+        &self,
+        state: &AppState,
+        project: &ProjectSummary,
+    ) -> Result<BTreeMap<String, BuildTarget>> {
         let config = state.acceptance.environments.config(&project.id)?;
         let preferences = self.preferences(&project.id)?;
         let mut targets = preferences.targets;
-        for target in &config.build_targets {
-            targets.insert(target.directory.clone(), target.clone());
+        for target in config.build_targets {
+            targets.insert(target.directory.clone(), target);
         }
-        if !targets.is_empty() {
-            return Ok(targets
-                .into_values()
-                .filter(|target| !preferences.excluded.contains(&target.directory))
-                .collect());
+        if targets.is_empty()
+            && let Some(configuration) = config.build
+        {
+            targets.insert(
+                ".".into(),
+                BuildTarget {
+                    directory: ".".into(),
+                    configuration,
+                    ..Default::default()
+                },
+            );
         }
-        if let Some(configuration) = config.build {
-            return Ok(vec![BuildTarget {
-                directory: ".".into(),
-                configuration,
-                ..Default::default()
-            }]
-            .into_iter()
-            .filter(|target| !preferences.excluded.contains(&target.directory))
-            .collect());
-        }
-        Ok(detect(Path::new(&project.root_path))
-            .candidates
-            .into_iter()
-            .filter(|candidate| !preferences.excluded.contains(&candidate.directory))
-            .map(|candidate| BuildTarget {
-                directory: candidate.directory,
-                configuration: candidate.configuration,
-                ..Default::default()
-            })
-            .collect())
+        targets.retain(|directory, _| !preferences.excluded.contains(directory));
+        Ok(targets)
     }
 
     pub fn prepare_detection(
@@ -257,7 +286,7 @@ impl ProjectRuntimeStore {
         detection
             .targets
             .retain(|target| !preferences.excluded.contains(&target.directory));
-        for target in self.targets(state, project)? {
+        for target in self.saved_targets(state, project)?.into_values() {
             if !detection
                 .candidates
                 .iter()
@@ -560,42 +589,115 @@ impl ProjectRuntimeStore {
         entry.record.updated_at = Utc::now();
         self.persist(entry)
     }
+    fn stored_runtimes(&self, project_id: &str) -> Result<Vec<Runtime>> {
+        let files = match std::fs::read_dir(self.project_dir(project_id)) {
+            Ok(files) => files,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut runtimes = Vec::new();
+        for file in files {
+            let file = file?;
+            let path = file.path();
+            if !file.file_type()?.is_file()
+                || !path.extension().is_some_and(|ext| ext == "json")
+                || file.file_name() == "preferences.json"
+            {
+                continue;
+            }
+            let record: Runtime = serde_json::from_slice(&std::fs::read(&path)?)?;
+            if record.project_id == project_id {
+                runtimes.push(record);
+            }
+        }
+        Ok(runtimes)
+    }
+
+    async fn runtime_snapshot(
+        &self,
+        state: &AppState,
+        project_id: &str,
+        directory: &str,
+    ) -> Result<Option<Runtime>> {
+        let Some(entry) = self.entry(project_id, directory).await? else {
+            return Ok(None);
+        };
+        let mut entry = entry.lock().await;
+        self.refresh(state, &mut entry).await?;
+        Ok(Some(entry.record.clone()))
+    }
+
     pub async fn overview(&self, state: &AppState, project: &ProjectSummary) -> Result<Overview> {
         let targets = self.targets(state, project)?;
         let preferences = self.preferences(&project.id)?;
-        let mut directories: Vec<String> = targets
+        let directories: BTreeSet<String> = targets
             .iter()
             .map(|target| target.directory.clone())
+            .chain(
+                self.stored_runtimes(&project.id)?
+                    .into_iter()
+                    .map(|runtime| runtime.directory)
+                    .filter(|directory| !preferences.excluded.contains(directory)),
+            )
             .collect();
-        // Keep removed targets visible while their services are still running.
-        if let Ok(files) = std::fs::read_dir(self.project_dir(&project.id)) {
-            for file in files.flatten() {
-                if file.path().extension().is_some_and(|ext| ext == "json")
-                    && file.file_name() != "preferences.json"
-                {
-                    let record: Runtime = serde_json::from_slice(&std::fs::read(file.path())?)?;
-                    if record.project_id == project.id
-                        && !preferences.excluded.contains(&record.directory)
-                        && !directories.contains(&record.directory)
-                    {
-                        directories.push(record.directory);
-                    }
-                }
-            }
-        }
         let mut runtimes = Vec::new();
         for directory in directories {
-            if let Some(entry) = self.entry(&project.id, &directory).await? {
-                let mut entry = entry.lock().await;
-                self.refresh(state, &mut entry).await?;
-                runtimes.push(entry.record.clone());
-            }
+            runtimes.extend(
+                self.runtime_snapshot(state, &project.id, &directory)
+                    .await?,
+            );
         }
         Ok(Overview {
             preferences,
             targets,
             runtimes,
         })
+    }
+
+    pub(crate) async fn runtime_group(
+        &self,
+        state: &AppState,
+        project: ProjectSummary,
+        include_failed: bool,
+    ) -> Result<Option<RuntimeGroup>> {
+        let mut records = self.stored_runtimes(&project.id)?;
+        let visible = |phase: Phase| phase.active() || include_failed && phase == Phase::Failed;
+        records.retain(|record| visible(record.phase));
+        if records.is_empty() {
+            return Ok(None);
+        }
+        records.sort_by(|a, b| a.directory.cmp(&b.directory));
+        let preferences = self.preferences(&project.id)?;
+        let project_id = &project.id;
+        let runtimes: Vec<_> = stream::iter(records)
+            .filter(|record| std::future::ready(!preferences.excluded.contains(&record.directory)))
+            .map(|record| async move {
+                self.runtime_snapshot(state, project_id, &record.directory)
+                    .await
+            })
+            .buffered(4)
+            .try_collect()
+            .await?;
+        let runtimes: Vec<_> = runtimes
+            .into_iter()
+            .flatten()
+            .filter(|record| visible(record.phase))
+            .map(|record| RuntimeSummary {
+                name: preferences
+                    .names
+                    .get(&record.directory)
+                    .cloned()
+                    .unwrap_or_else(|| record.directory.clone()),
+                directory: record.directory,
+                phase: record.phase,
+                location: record.location,
+            })
+            .collect();
+        Ok((!runtimes.is_empty()).then_some(RuntimeGroup {
+            project_id: project.id,
+            project_name: project.name,
+            runtimes,
+        }))
     }
 
     pub async fn start(

@@ -447,6 +447,82 @@ async fn location_preferences_survive_reload_and_are_isolated_by_project_and_sub
 
 #[cfg(unix)]
 #[tokio::test]
+async fn runtime_status_route_shares_live_services_between_workspace_and_project() {
+    let (fixture, project) = setup("exec sleep 60").await;
+    let other = fixture
+        .state
+        .create_project(CreateProjectInput {
+            name: "Other workspace project".into(),
+            root_path: fixture.root.join("another").to_string_lossy().into_owned(),
+        })
+        .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = api::router().with_state(fixture.state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let url = format!("{origin}/v2/project-runtimes");
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    let fetch = |scope: Option<&str>| {
+        let request = client.get(&url).headers(fixture.headers.clone());
+        match scope {
+            Some(id) => request.query(&[("project_id", id)]),
+            None => request,
+        }
+    };
+    let empty: Value = fetch(None).send().await.unwrap().json().await.unwrap();
+    assert_eq!(empty["data"], json!([]));
+
+    let store = &fixture.state.project_runtimes;
+    store
+        .rename_target(&fixture.state, &project, "api", "Local API")
+        .await
+        .unwrap();
+    let start = client
+        .post(format!("{origin}/v2/projects/{}/runtime/start", project.id))
+        .headers(fixture.headers.clone())
+        .json(&json!({"directory": "api"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), 200);
+    wait_for(&fixture, &project, Phase::Running).await;
+    let global: Value = fetch(None).send().await.unwrap().json().await.unwrap();
+    let scoped: Value = fetch(Some(&project.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let unrelated: Value = fetch(Some(&other.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(global, scoped);
+    assert_eq!(
+        scoped["data"],
+        json!([{
+            "project_id": project.id,
+            "project_name": project.name,
+            "runtimes": [{"directory":"api", "name":"Local API", "phase":"running", "location":"host"}],
+        }])
+    );
+    assert_eq!(unrelated["data"], json!([]));
+    store
+        .stop(&fixture.state, &project.id, "api")
+        .await
+        .unwrap();
+    let stopped: Value = fetch(None).send().await.unwrap().json().await.unwrap();
+    assert_eq!(stopped["data"], json!([]));
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn host_lifecycle_exclusive_leases_expiration_and_fencing() {
     let (fixture, project) = setup("printf 'runtime started\n'; exec sleep 60").await;
     let store = &fixture.state.project_runtimes;

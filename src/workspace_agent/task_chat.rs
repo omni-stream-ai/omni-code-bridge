@@ -425,6 +425,7 @@ mod tests {
         }
         let auth = state
             .request_client_auth(ClientAuthRequestInput {
+                device_kind: None,
                 client_id: "task-chat".into(),
                 device_name: None,
             })
@@ -462,6 +463,8 @@ mod tests {
                 }]),
                 ai_approval: None,
                 acp_servers: None,
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .unwrap();
@@ -473,6 +476,10 @@ mod tests {
             session_id: None,
         };
         let input = || ChatInput {
+            voice_call: false,
+            selected_session_id: None,
+            client_settings: Value::Null,
+            client_id: None,
             references: Vec::new(),
             configuration: None,
             request_id: Some(request_id.clone()),
@@ -526,6 +533,10 @@ mod tests {
             State(state.clone()),
             Query(query.clone()),
             Json(ChatInput {
+                voice_call: false,
+                selected_session_id: None,
+                client_settings: Value::Null,
+                client_id: None,
                 references: Vec::new(),
                 configuration: None,
                 request_id: None,

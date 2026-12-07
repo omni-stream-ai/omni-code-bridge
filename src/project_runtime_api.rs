@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::IntoResponse,
     routing::{get, post},
 };
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 
 use super::{Location, Overview, Runtime};
@@ -16,6 +18,7 @@ use crate::{
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/v2/project-runtimes", get(runtime_status))
         .route(
             "/v2/projects/{project_id}/runtime",
             get(overview).post(save_location),
@@ -35,6 +38,39 @@ pub fn router() -> Router<Arc<AppState>> {
             "/v2/projects/{project_id}/runtime/targets/delete",
             post(delete_target),
         )
+}
+
+#[derive(Deserialize)]
+struct StatusQuery {
+    project_id: Option<String>,
+}
+
+async fn runtime_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<StatusQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    crate::api::authorize_request(&headers, &state).await?;
+    let (projects, include_failed) = match query.project_id {
+        Some(id) => (state.find_project(&id).await.into_iter().collect(), true),
+        None => (state.list_projects().await, false),
+    };
+    let groups: Vec<_> = stream::iter(projects)
+        .map(|project| {
+            state
+                .project_runtimes
+                .runtime_group(&state, project, include_failed)
+        })
+        .buffered(4)
+        .try_collect()
+        .await
+        .map_err(error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(ApiResponse {
+            data: groups.into_iter().flatten().collect::<Vec<_>>(),
+        }),
+    ))
 }
 pub(crate) fn error(error: impl std::fmt::Display) -> ApiError {
     let message = error.to_string();

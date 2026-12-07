@@ -82,9 +82,13 @@ pub fn read_config(path: &Path) -> Result<Value> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
-    let doc = std::str::from_utf8(&bytes)?.parse::<toml::Table>()?;
+    decode_config(&bytes)
+}
+
+fn decode_config(bytes: &[u8]) -> Result<Value> {
+    let doc = std::str::from_utf8(bytes)?.parse::<toml::Table>()?;
     Ok(
-        json!({"servers": doc.get("mcp_servers").map(serde_json::to_value).transpose()?.unwrap_or(json!({})), "revision": revision(&bytes)}),
+        json!({"servers": doc.get("mcp_servers").map(serde_json::to_value).transpose()?.unwrap_or(json!({})), "revision": revision(bytes)}),
     )
 }
 
@@ -198,6 +202,40 @@ pub async fn save_config(
     update: Option<ConfigUpdate>,
     expected: &str,
 ) -> Result<Value> {
+    let written = edit_codex_config(path, Some(expected), |doc| {
+        if doc
+            .get("mcp_servers")
+            .is_some_and(|item| !item.is_table_like())
+        {
+            bail!("mcp_servers must be a TOML table");
+        }
+        if let Some(update) = update {
+            validate_server(name, &update.config)?;
+            let table: toml::Table = [("server".into(), toml::Value::try_from(&update.config)?)]
+                .into_iter()
+                .collect();
+            let source = toml::to_string(&table)?.parse::<toml_edit::DocumentMut>()?;
+            if doc.get("mcp_servers").is_none() {
+                doc["mcp_servers"] = toml_edit::Item::Table(toml_edit::Table::new());
+            }
+            doc["mcp_servers"][name] = source["server"].clone();
+        } else if let Some(servers) = doc
+            .get_mut("mcp_servers")
+            .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            servers.remove(name);
+        }
+        Ok(())
+    })
+    .await?;
+    decode_config(&written)
+}
+
+pub(crate) async fn edit_codex_config(
+    path: &Path,
+    expected: Option<&str>,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<Vec<u8>> {
     static WRITES: Mutex<()> = Mutex::const_new(());
     let _guard = WRITES.lock().await;
     let resolved = match std::fs::canonicalize(path) {
@@ -213,32 +251,12 @@ pub async fn save_config(
             Err(e)
         }
     })?;
-    if revision(&bytes) != expected {
+    if expected.is_some_and(|expected| revision(&bytes) != expected) {
         bail!("Configuration changed. Refresh before saving.");
     }
     let mut doc = std::str::from_utf8(&bytes)?.parse::<toml_edit::DocumentMut>()?;
-    if doc
-        .get("mcp_servers")
-        .is_some_and(|item| !item.is_table_like())
-    {
-        bail!("mcp_servers must be a TOML table");
-    }
-    if let Some(update) = update {
-        validate_server(name, &update.config)?;
-        let table: toml::Table = [("server".into(), toml::Value::try_from(&update.config)?)]
-            .into_iter()
-            .collect();
-        let source = toml::to_string(&table)?.parse::<toml_edit::DocumentMut>()?;
-        if doc.get("mcp_servers").is_none() {
-            doc["mcp_servers"] = toml_edit::Item::Table(toml_edit::Table::new());
-        }
-        doc["mcp_servers"][name] = source["server"].clone();
-    } else if let Some(servers) = doc
-        .get_mut("mcp_servers")
-        .and_then(toml_edit::Item::as_table_like_mut)
-    {
-        servers.remove(name);
-    }
+    edit(&mut doc)?;
+    let written = doc.to_string().into_bytes();
     let parent = path.parent().context("Missing config directory")?;
     std::fs::create_dir_all(parent)?;
     let temp = parent.join(format!(".omni-mcp-{}.tmp", uuid::Uuid::new_v4()));
@@ -255,7 +273,7 @@ pub async fn save_config(
         if let Ok(metadata) = std::fs::metadata(path) {
             file.set_permissions(metadata.permissions())?;
         }
-        file.write_all(doc.to_string().as_bytes())?;
+        file.write_all(&written)?;
         file.sync_all()?;
         // Check again just before rename; never silently overwrite a detected CLI edit.
         let current = std::fs::read(path).or_else(|error| {
@@ -265,7 +283,7 @@ pub async fn save_config(
                 Err(error)
             }
         })?;
-        if revision(&current) != expected {
+        if current != bytes {
             bail!("Configuration changed. Refresh before saving.");
         }
         std::fs::rename(&temp, path)?;
@@ -275,7 +293,7 @@ pub async fn save_config(
         let _ = std::fs::remove_file(&temp);
     }
     result?;
-    read_config(path)
+    Ok(written)
 }
 
 type RpcReply = oneshot::Sender<std::result::Result<Value, String>>;
@@ -308,11 +326,18 @@ impl Drop for Peer {
     }
 }
 impl Peer {
-    async fn spawn(profile: &str, cwd: &Path) -> Result<Arc<Self>> {
-        let child = crate::adapter::spawn_codex_mcp_server(profile, cwd)?;
+    async fn spawn(
+        profile: &str,
+        cwd: &Path,
+        runtime: Option<&crate::agent_runtime_plugins::NativeLaunch>,
+    ) -> Result<Arc<Self>> {
+        let child = crate::adapter::spawn_codex_mcp_server(profile, cwd, runtime)?;
         Self::from_child(child, cwd).await
     }
-    async fn from_child(mut child: tokio::process::Child, cwd: &Path) -> Result<Arc<Self>> {
+    pub(crate) async fn from_child(
+        mut child: tokio::process::Child,
+        cwd: &Path,
+    ) -> Result<Arc<Self>> {
         let mut stdin = child.stdin.take().context("Missing Codex stdin")?;
         let stdout = child.stdout.take().context("Missing Codex stdout")?;
         let stderr = child.stderr.take().context("Missing Codex stderr")?;
@@ -554,17 +579,24 @@ struct Entry {
     peer: Arc<Peer>,
     touched: std::time::Instant,
 }
-fn peers() -> &'static Mutex<HashMap<String, Entry>> {
-    static PEERS: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
+type PeerKey = (String, Option<crate::agent_runtime_plugins::NativeLaunch>);
+
+fn peers() -> &'static Mutex<HashMap<PeerKey, Entry>> {
+    static PEERS: OnceLock<Mutex<HashMap<PeerKey, Entry>>> = OnceLock::new();
     PEERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-pub async fn peer(profile: &str, cwd: &Path) -> Result<Arc<Peer>> {
+pub async fn peer(
+    profile: &str,
+    cwd: &Path,
+    runtime: Option<crate::agent_runtime_plugins::NativeLaunch>,
+) -> Result<Arc<Peer>> {
     let key = format!(
         "{}:{}:{}",
         config_path(profile)?.display(),
         profile,
         cwd.display()
     );
+    let key = (key, runtime);
     let mut peers = peers().lock().await;
     peers.retain(|_, e| e.touched.elapsed() < Duration::from_secs(1800));
     if let Some(entry) = peers.get_mut(&key) {
@@ -576,7 +608,7 @@ pub async fn peer(profile: &str, cwd: &Path) -> Result<Arc<Peer>> {
     if peers.len() >= 16 {
         bail!("Too many MCP management connections; disconnect an unused scope first");
     }
-    let peer = Peer::spawn(profile, cwd).await?;
+    let peer = Peer::spawn(profile, cwd, key.1.as_ref()).await?;
     peers.insert(
         key,
         Entry {
@@ -593,7 +625,7 @@ pub async fn disconnect(profile: &str, cwd: &Path) -> Result<()> {
         profile,
         cwd.display()
     );
-    peers().lock().await.remove(&key);
+    peers().lock().await.retain(|(scope, _), _| scope != &key);
     Ok(())
 }
 
@@ -687,13 +719,112 @@ pub async fn invalidate(profile: &str) -> Result<()> {
     peers()
         .lock()
         .await
-        .retain(|key, _| !key.starts_with(&prefix));
+        .retain(|(scope, _), _| !scope.starts_with(&prefix));
     Ok(())
 }
 
 #[cfg(test)]
 mod integration_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires OMNI_MCP_TEST_CODEX and OMNI_MCP_TEST_PYTHON; uses an isolated native runtime"]
+    async fn real_codex_resource_allowlist_filters_skills_and_mcp_before_a_turn() {
+        let binary = std::env::var("OMNI_MCP_TEST_CODEX").unwrap();
+        let python = std::env::var("OMNI_MCP_TEST_PYTHON").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        for name in ["allowed-skill", "hidden-skill"] {
+            let folder = cwd.join(".agents/skills").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Test skill\n---\nTest\n"),
+            )
+            .unwrap();
+        }
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_server.py");
+        let config = json!({"model":"gpt-5.4", "mcp_servers":{
+            "visible":{"command":python,"args":[fixture]},
+            "hidden.with.dot":{"command":python,"args":[fixture]},
+        }});
+        let original = toml::to_string(&config).unwrap();
+        std::fs::write(dir.path().join("config.toml"), &original).unwrap();
+        let entry = toml::Value::Table(toml::Table::from_iter([
+            (
+                "path".into(),
+                toml::Value::String(
+                    cwd.join(".agents/skills/hidden-skill/SKILL.md")
+                        .display()
+                        .to_string(),
+                ),
+            ),
+            ("enabled".into(), toml::Value::Boolean(false)),
+        ]));
+        let child = tokio::process::Command::new(binary)
+            .args([
+                "app-server",
+                "--listen",
+                "stdio://",
+                "-c",
+                "mcp_servers={\"hidden.with.dot\"={enabled=false}}",
+                "-c",
+            ])
+            .arg(format!("skills.config={}", toml::Value::Array(vec![entry])))
+            .env("CODEX_HOME", dir.path())
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let peer = Peer::from_child(child, &cwd).await.unwrap();
+        let listing = peer
+            .rpc("skills/list", json!({"cwds":[cwd]}))
+            .await
+            .unwrap();
+        let skills = listing["data"][0]["skills"]
+            .as_array()
+            .expect("native skill listing");
+        assert!(
+            skills
+                .iter()
+                .any(|value| value["name"] == "allowed-skill" && value["enabled"] == true),
+            "{listing}"
+        );
+        assert!(
+            !skills
+                .iter()
+                .any(|value| value["name"] == "hidden-skill" && value["enabled"] == true),
+            "{listing}"
+        );
+        let thread = peer.thread_id().await.unwrap();
+        let listing = peer
+            .rpc("mcpServerStatus/list", json!({"threadId":thread}))
+            .await
+            .unwrap();
+        let servers = listing["data"].as_array().unwrap();
+        assert!(
+            servers
+                .iter()
+                .any(|value| value["name"] == "visible" && value["tools"].get("echo").is_some()),
+            "{listing}"
+        );
+        assert!(
+            !servers
+                .iter()
+                .any(|value| value["name"] == "hidden.with.dot"
+                    && value["runtimeStatus"] != "disabled"),
+            "{listing}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+            original
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires OMNI_MCP_TEST_CODEX and OMNI_MCP_TEST_PYTHON; uses an isolated CODEX_HOME"]
     async fn real_codex_mcp_inventory_tools_resources_and_elicitation() {

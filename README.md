@@ -86,6 +86,8 @@ Agent binary paths can be overridden with `OMNI_CODE_CODEX_BIN` and `OMNI_CODE_O
 
 ## HTTP API
 
+For agent runtime plugin management, session binding, and process scheduling, see the [Agent runtime plugin design (Chinese)](docs/agent-runtime-plugins.md).
+
 | Endpoint | Description |
 | --- | --- |
 | `POST /client-auth/requests` | Request approval for a client |
@@ -345,8 +347,8 @@ omni-code-bridge client-auth list --pending
 # approve a specific request
 omni-code-bridge client-auth approve --request-id <request-id>
 
-# approve all pending requests at once
-omni-code-bridge client-auth approve
+# reject a specific request instead
+omni-code-bridge client-auth reject --request-id <request-id>
 ```
 
 3. Client polls `GET /client-auth/requests/{request_id}` until `status` becomes `approved` and a `token` is returned

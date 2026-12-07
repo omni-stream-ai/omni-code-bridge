@@ -1,6 +1,6 @@
 //! Explicitly selected files and skills supplied by the workspace composer.
 use super::*;
-use crate::models::{AgentKind, ProjectSummary};
+use crate::models::ProjectSummary;
 use std::path::{Component, Path};
 use tokio::io::AsyncReadExt;
 
@@ -21,7 +21,6 @@ impl ComposerReference {
 pub(super) async fn resolve(
     projects: &[ProjectSummary],
     selected_project: Option<&str>,
-    agent: AgentKind,
     references: &[ComposerReference],
 ) -> Result<Vec<Value>, String> {
     if references.len() > 16 {
@@ -97,14 +96,13 @@ pub(super) async fn resolve(
                     "path":path, "content":String::from_utf8_lossy(&content), "truncated":truncated}));
             }
             ComposerReference::Skill { name, .. } => {
-                if agent != AgentKind::Codex
-                    || name.is_empty()
+                if name.is_empty()
                     || name.len() > 200
                     || !name
                         .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
                 {
-                    return Err("Invalid skill for the selected execution agent".into());
+                    return Err("Invalid skill name".into());
                 }
                 result.push(json!({"kind":"skill", "project_id":id, "project_name":project.name, "name":name}));
             }
@@ -146,7 +144,6 @@ mod tests {
         let result = resolve(
             &projects,
             None,
-            AgentKind::Pi,
             &[reference("read me.txt"), reference("read me.txt")],
         )
         .await
@@ -154,33 +151,24 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["content"], "actual project content");
         for path in ["../outside", "/etc/passwd", ".", "missing"] {
-            assert!(
-                resolve(&projects, None, AgentKind::Pi, &[reference(path)])
-                    .await
-                    .is_err()
-            );
+            assert!(resolve(&projects, None, &[reference(path)]).await.is_err());
         }
         assert!(
-            resolve(
-                &projects,
-                Some("other"),
-                AgentKind::Pi,
-                &[reference("read me.txt")]
-            )
-            .await
-            .is_err()
+            resolve(&projects, Some("other"), &[reference("read me.txt")])
+                .await
+                .is_err()
         );
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(std::env::temp_dir(), root.join("outside")).unwrap();
             assert!(
-                resolve(&projects, None, AgentKind::Pi, &[reference("outside")])
+                resolve(&projects, None, &[reference("outside")])
                     .await
                     .is_err()
             );
         }
         std::fs::write(root.join("large"), vec![b'x'; 20 * 1024]).unwrap();
-        let large = resolve(&projects, None, AgentKind::Pi, &[reference("large")])
+        let large = resolve(&projects, None, &[reference("large")])
             .await
             .unwrap();
         assert_eq!(large[0]["truncated"], true);
@@ -189,35 +177,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skills_require_the_matching_execution_agent_and_project() {
+    async fn skills_require_a_valid_name_and_matching_project() {
         let projects = [project(Path::new("."))];
         let skill = ComposerReference::Skill {
             project_id: "project".into(),
             name: "review".into(),
         };
-        let result = resolve(
-            &projects,
-            Some("project"),
-            AgentKind::Codex,
-            &[skill.clone()],
-        )
-        .await
-        .unwrap();
+        let result = resolve(&projects, Some("project"), std::slice::from_ref(&skill))
+            .await
+            .unwrap();
         assert_eq!(result[0]["name"], "review");
-        assert!(
-            resolve(&projects, None, AgentKind::Pi, &[skill])
-                .await
-                .is_err()
-        );
+        assert!(resolve(&projects, Some("other"), &[skill]).await.is_err());
         let invalid = ComposerReference::Skill {
             project_id: "project".into(),
             name: "../skill".into(),
         };
-        assert!(
-            resolve(&projects, None, AgentKind::Codex, &[invalid])
-                .await
-                .is_err()
-        );
+        assert!(resolve(&projects, None, &[invalid]).await.is_err());
     }
 
     #[test]

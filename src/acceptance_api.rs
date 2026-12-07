@@ -124,6 +124,8 @@ async fn project_environment(
 #[serde(deny_unknown_fields)]
 struct SaveEnvironment {
     #[serde(default)]
+    expected_runtime_targets: Option<Vec<crate::project_detection::BuildTarget>>,
+    #[serde(default)]
     build: Option<crate::project_detection::BuildConfiguration>,
     #[serde(default)]
     build_targets: Vec<crate::project_detection::BuildTarget>,
@@ -146,8 +148,23 @@ async fn save_project_environment(
     Json(input): Json<SaveEnvironment>,
 ) -> Result<Json<ApiResponse<EnvironmentSettings>>, ApiError> {
     crate::api::authorize_request(&headers, &state).await?;
-    require_project(&state, &project_id).await?;
+    let project = state
+        .find_project(&project_id)
+        .await
+        .ok_or_else(|| bad_request("project not found"))?;
     let _profiles = state.project_runtimes.profiles_lock.lock().await;
+    if let Some(expected) = input.expected_runtime_targets
+        && state
+            .project_runtimes
+            .targets(&state, &project)
+            .map_err(internal)?
+            != expected
+    {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            message: "子项目配置已更新，请重新打开 Agent 建议后再保存".into(),
+        });
+    }
     let excluded = state
         .project_runtimes
         .preferences(&project_id)
@@ -206,6 +223,8 @@ struct DetectEnvironment {
     #[serde(default)]
     all_targets: bool,
     #[serde(default)]
+    runtime_review: bool,
+    #[serde(default)]
     current: crate::project_detection::BuildConfiguration,
     #[serde(default)]
     target_directory: Option<String>,
@@ -230,6 +249,9 @@ async fn detect_project_environment(
     input.current.validate().map_err(operation_error)?;
     if input.all_targets && input.target_directory.is_some() {
         return Err(bad_request("全项目配置不能限定单个子项目"));
+    }
+    if input.runtime_review && (!input.all_targets || !input.agent || input.session_id.is_some()) {
+        return Err(bad_request("运行命令讨论需要全项目 Agent 识别"));
     }
     let root = std::path::Path::new(&project.root_path);
     let mut detection = crate::project_detection::detect(root);
@@ -258,15 +280,44 @@ async fn detect_project_environment(
                 .filter(|target| !excluded.contains(&target.directory))
                 .cloned()
                 .collect();
-            crate::project_detection::configure_all_targets(
-                &state,
-                &project_id,
-                root,
-                &detection,
-                &current_targets,
-                input.agent,
-            )
-            .await
+            if input.runtime_review {
+                if detection.candidates.is_empty() && !excluded.contains(".") {
+                    detection
+                        .candidates
+                        .push(crate::project_detection::BuildCandidate {
+                            directory: ".".into(),
+                            configuration: Default::default(),
+                            evidence: Vec::new(),
+                            warnings: Vec::new(),
+                        });
+                }
+                crate::project_detection::identify_with_agent(
+                    &state,
+                    &project_id,
+                    root,
+                    &input.current,
+                    &detection,
+                    None,
+                    &crate::project_detection::IdentificationContext {
+                        all_targets: true,
+                        runtime_review: true,
+                        requirements: input.requirements,
+                        current_targets,
+                        ..Default::default()
+                    },
+                )
+                .await
+            } else {
+                crate::project_detection::configure_all_targets(
+                    &state,
+                    &project_id,
+                    root,
+                    &detection,
+                    &current_targets,
+                    input.agent,
+                )
+                .await
+            }
         } else {
             crate::project_detection::identify_with_agent(
                 &state,
@@ -280,6 +331,7 @@ async fn detect_project_environment(
                     requirements: input.requirements,
                     session_id: input.session_id,
                     current_targets: input.current_targets,
+                    ..Default::default()
                 },
             )
             .await

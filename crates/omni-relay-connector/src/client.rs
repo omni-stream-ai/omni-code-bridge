@@ -157,11 +157,24 @@ impl RelayClient {
         session: &Session,
         name: &str,
         policy: &str,
+        config: Config,
+    ) -> Result<Config> {
+        ensure!(
+            validate_relay_url(&session.relay)? == self.relay,
+            "relay mismatch"
+        );
+        self.enroll_with_token(&session.token, name, policy, config)
+            .await
+    }
+    pub(crate) async fn enroll_with_token(
+        &self,
+        token: &str,
+        name: &str,
+        policy: &str,
         mut config: Config,
     ) -> Result<Config> {
         ensure!(
-            validate_relay_url(&session.relay)? == self.relay
-                && validate_relay_url(&config.relay)? == self.relay,
+            validate_relay_url(&config.relay)? == self.relay,
             "relay mismatch"
         );
         ensure!(
@@ -172,7 +185,7 @@ impl RelayClient {
         let response = self
             .http
             .post(self.relay.join("/v1/services")?)
-            .bearer_auth(&session.token)
+            .bearer_auth(token)
             .json(&serde_json::json!({"name": name, "kind": config.kind, "policy": policy}))
             .send()
             .await?;
@@ -217,10 +230,13 @@ impl RelayClient {
             validate_relay_url(&session.relay)? == self.relay,
             "relay mismatch"
         );
+        self.services_with_token(&session.token).await
+    }
+    pub(crate) async fn services_with_token(&self, token: &str) -> Result<serde_json::Value> {
         let response = self
             .http
             .get(self.relay.join("/v1/services")?)
-            .bearer_auth(&session.token)
+            .bearer_auth(token)
             .send()
             .await?;
         ensure!(

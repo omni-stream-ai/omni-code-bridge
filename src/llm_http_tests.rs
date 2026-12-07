@@ -7,6 +7,7 @@ use serde_json::json;
 struct Http {
     state: Arc<AppState>,
     task: tokio::task::JoinHandle<()>,
+    dispatch: tokio::task::JoinHandle<()>,
     client: Client,
     url: String,
 }
@@ -24,8 +25,10 @@ impl Http {
             .await;
         state.clear_push_devices_for_test().await;
         let state = Arc::new(state);
+        let dispatch = state.start_turn_dispatch();
         let auth = state
             .request_client_auth(crate::models::ClientAuthRequestInput {
+                device_kind: None,
                 client_id: "model-api-test".into(),
                 device_name: None,
             })
@@ -56,6 +59,7 @@ impl Http {
         Self {
             state,
             task,
+            dispatch,
             client,
             url,
         }
@@ -103,6 +107,18 @@ impl Http {
         provider: &str,
         id: &str,
     ) -> String {
+        self.create_with_runtime(root, kind, provider, id, None)
+            .await
+    }
+
+    async fn create_with_runtime(
+        &self,
+        root: &Path,
+        kind: AgentKind,
+        provider: &str,
+        id: &str,
+        runtime_plugin_id: Option<&str>,
+    ) -> String {
         let project = self
             .json(
                 Method::POST,
@@ -112,7 +128,8 @@ impl Http {
             )
             .await;
         let session = self.json(Method::POST, "/v2/sessions", Some(json!({
-            "client_session_id":id,"project_id":project["id"],"title":"HTTP regression", "agent":kind,"provider_id":provider
+            "client_session_id":id,"project_id":project["id"],"title":"HTTP regression", "agent":kind,"provider_id":provider,
+            "runtime_plugin_id":runtime_plugin_id,
         })), 201).await;
         assert_eq!(session["id"], id);
         id.to_string()
@@ -166,6 +183,7 @@ mod handoff;
 impl Drop for Http {
     fn drop(&mut self) {
         self.task.abort();
+        self.dispatch.abort();
     }
 }
 
@@ -220,8 +238,25 @@ async fn exercise(root: &Path, kind: AgentKind) {
         2
     );
     assert!(first.records().await.is_empty() && second.records().await.is_empty());
-    let one = api.create(root, kind, "bridge-mock").await;
-    let two = api.create(root, kind, "provider-b").await;
+    let runtime_plugin_id: Option<&str> = None;
+    let one = api
+        .create_with_runtime(
+            root,
+            kind,
+            "bridge-mock",
+            &uuid::Uuid::new_v4().to_string(),
+            runtime_plugin_id,
+        )
+        .await;
+    let two = api
+        .create_with_runtime(
+            root,
+            kind,
+            "provider-b",
+            &uuid::Uuid::new_v4().to_string(),
+            runtime_plugin_id,
+        )
+        .await;
     let turn = api.turn(&one, "http-first-history", None).await;
     let snapshot = api.finished(&one, &turn, "completed").await;
     assert!(snapshot.to_string().contains("mock-ok"));
@@ -428,7 +463,22 @@ async fn exercise(root: &Path, kind: AgentKind) {
         .await;
     assert!(restored["session"]["model"].is_null() || restored["model"].is_null());
     let t = api.turn(&one, "after-restart-marker", None).await;
-    api.finished(&one, &t, "completed").await;
+    let snapshot = api.finished(&one, &t, "completed").await;
+    if let Some(id) = runtime_plugin_id {
+        assert_eq!(snapshot["session"]["config"]["runtime_plugin_id"], id);
+        let fork = api
+            .json(Method::POST, &format!("/v2/sessions/{one}/fork"), None, 201)
+            .await;
+        let fork_state = api
+            .json(
+                Method::GET,
+                &format!("/v2/sessions/{}/state", fork["id"].as_str().unwrap()),
+                None,
+                200,
+            )
+            .await;
+        assert_eq!(fork_state["session"]["config"]["runtime_plugin_id"], id);
+    }
     let body = selected.records().await.last().unwrap()["body"].clone();
     assert_eq!(body["model"], winner["model"]);
     assert!(
@@ -463,16 +513,19 @@ async fn exercise(root: &Path, kind: AgentKind) {
     let before = selected.records().await.len();
     let t = api.turn(&one, "HTTP cancellation", None).await;
     seen(selected, before + 1).await;
-    let response = api
-        .request(
+    let turn_id = t["turn_id"].as_str().unwrap();
+    let response = if kind == AgentKind::Codex {
+        api.request(Method::POST, &format!("/v2/sessions/{one}/commands"), Some(json!({
+            "type": "cancel", "command_id": "http-native-stop", "payload": { "turn_id": turn_id }
+        }))).await
+    } else {
+        api.request(
             Method::POST,
-            &format!(
-                "/v2/sessions/{one}/turns/{}/cancel",
-                t["turn_id"].as_str().unwrap()
-            ),
+            &format!("/v2/sessions/{one}/turns/{turn_id}/cancel"),
             None,
         )
-        .await;
+        .await
+    };
     assert!(response.status().is_success());
     api.finished(&one, &t, "cancelled").await;
     selected
@@ -520,9 +573,107 @@ async fn model_api_http_real_codex_lifecycle() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn model_api_http_claude_adapter_executes_turns() {
+    let Some(root) = isolated("http::model_api_http_claude_adapter_executes_turns").await else {
+        return;
+    };
+    let script = root.join("claude-adapter.py");
+    std::fs::write(
+        &script,
+        r#"
+import json
+import sys
+
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+resumed = False
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    params = message.get("params", {})
+    request_id = message.get("id")
+    if method == "turn/start":
+        send({"id": request_id, "result": {"turn_id": "adapter-turn"}})
+        text = "plugin-resumed" if resumed else "plugin-created"
+        send({"method": "turn/event", "params": {
+            "session_id": params["session_id"],
+            "turn_id": "adapter-turn",
+            "seq": 1,
+            "event": {
+                "kind": "item/delta",
+                "item_id": "message-1",
+                "channel": "text",
+                "delta": text,
+            },
+        }})
+        send({"method": "turn/event", "params": {
+            "session_id": params["session_id"],
+            "turn_id": "adapter-turn",
+            "seq": 2,
+            "event": {"kind": "turn/completed", "status": "completed"},
+        }})
+        continue
+    if method == "initialize":
+        result = {"contract": "omni-agent-adapter/1", "capabilities": []}
+    elif method == "session/new":
+        result = {"session_id": "adapter-session", "native_id": "adapter-session"}
+    elif method == "session/load":
+        assert params["native_id"] == "adapter-session"
+        resumed = True
+        result = {"resumable": True, "native_id": "adapter-session"}
+    elif method == "health":
+        result = {"status": "ok"}
+    elif method == "shutdown":
+        result = {}
+    else:
+        if request_id is not None:
+            send({"id": request_id, "error": {"code": -32601, "message": "unknown method"}})
+        continue
+    if request_id is not None:
+        send({"id": request_id, "result": result})
+"#,
+    )
+    .unwrap();
+    let api = Http::start(&root).await;
+    api.json(
+        Method::POST,
+        "/v2/agent-runtime-plugins",
+        Some(json!({
+            "schema_version": 1, "id": "test-adapter-claude",
+            "name": "Test Claude Adapter", "version": "1.0.0",
+            "capabilities": ["agent_runtime"],
+            "capability_configs": {"agent_runtime": {
+                "contract": "omni-agent-adapter/1",
+                "command": "python3", "args": [script],
+            }},
+        })),
+        200,
+    )
+    .await;
+    let session = api
+        .create_with_runtime(
+            &root,
+            AgentKind::ClaudeCode,
+            "native",
+            &uuid::Uuid::new_v4().to_string(),
+            Some("test-adapter-claude"),
+        )
+        .await;
+    for expected in ["plugin-created", "plugin-resumed"] {
+        let turn = api.turn(&session, "hello", None).await;
+        let snapshot = api.finished(&session, &turn, "completed").await;
+        assert!(snapshot.to_string().contains(expected), "{snapshot}");
+        assert_eq!(
+            snapshot["session"]["config"]["runtime_plugin_id"],
+            "test-adapter-claude"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn model_api_http_real_codex_consumes_queued_followup() {
-    // The subprocess must inherit the real executable, not a concurrent mock's env.
-    let _lock = crate::adapter::tests::codex_test_lock().await;
     let Some(root) = isolated("http::model_api_http_real_codex_consumes_queued_followup").await
     else {
         return;
@@ -553,19 +704,20 @@ async fn model_api_http_real_codex_consumes_queued_followup() {
     seen(&server, 1).await;
     let command = json!({
         "command_id":"native-steer-command",
-        "user_message_id":"native-steered-user",
-        "content":"native-steered-marker",
-        "attachments":[]
+        "type":"steer",
+        "payload": {
+            "turn_id":turn["turn_id"],
+            "message_id":"native-steered-user",
+            "content":"native-steered-marker",
+            "attachments":[]
+        }
     });
-    let path = format!(
-        "/v2/sessions/{id}/turns/{}/steer",
-        turn["turn_id"].as_str().unwrap()
-    );
+    let path = format!("/v2/sessions/{id}/commands");
     let queued = api
         .json(Method::POST, &path, Some(command.clone()), 202)
         .await;
     assert_eq!(queued["message"]["state"], "pending");
-    let duplicate = api.json(Method::POST, &path, Some(command), 202).await;
+    let duplicate = api.json(Method::POST, &path, Some(command), 200).await;
     assert_eq!(duplicate["created"], false);
     let snapshot = api.finished(&id, &turn, "completed").await;
     assert_eq!(snapshot["turns"].as_array().unwrap().len(), 1, "{snapshot}");
@@ -579,6 +731,15 @@ async fn model_api_http_real_codex_consumes_queued_followup() {
         })
         .expect("steered input retained");
     assert_eq!(input["state"], "completed");
+    let receipt = api
+        .json(
+            Method::GET,
+            &format!("{path}/native-steer-command"),
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(receipt["message"]["state"], "completed");
     let requests = server.records().await;
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert!(

@@ -2,6 +2,14 @@
 use super::*;
 use axum::routing::delete;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AssistantMode {
+    #[default]
+    Discuss,
+    AutoDispatch,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Conversation {
     id: String,
@@ -9,6 +17,8 @@ pub(super) struct Conversation {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     pub configuration: ChatConfiguration,
+    #[serde(default)]
+    pub mode: AssistantMode,
     #[serde(default)]
     pub active_project_id: Option<String>,
 }
@@ -112,6 +122,7 @@ fn migrate(memory: &mut Memory) {
                     created_at: Utc::now(),
                     updated_at: Utc::now(),
                     configuration: settings,
+                    mode: AssistantMode::default(),
                     active_project_id: (!project.is_empty()).then(|| project.to_string()),
                 },
             );
@@ -167,6 +178,7 @@ pub(super) async fn scope(
                     agent: memory.dispatch_settings.agent,
                     approval_mode: Some(default_mode),
                 },
+                mode: AssistantMode::default(),
                 active_project_id: None,
             });
         state.workspace_agent.save(&next).await.map_err(failure)?;
@@ -268,12 +280,50 @@ pub(super) fn apply_memories(
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/workspace-agent/conversations", get(history))
+        .route("/workspace-agent/mode", axum::routing::put(save_mode))
         .route(
             "/workspace-agent/approval-mode",
             get(approval_mode).put(save_approval_mode),
         )
         .route("/workspace-agent/memories", get(get_memories))
         .route("/workspace-agent/memories/{id}", delete(forget))
+}
+
+pub(super) fn mode(memory: &Memory, query: &ScopeQuery) -> AssistantMode {
+    query
+        .conversation_id
+        .as_ref()
+        .and_then(|id| memory.conversations.get(id))
+        .map(|conversation| conversation.mode)
+        .unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ModeInput {
+    pub(super) assistant_mode: AssistantMode,
+}
+
+pub(super) async fn save_mode(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<ModeInput>,
+) -> Result<Json<ApiResponse<Value>>, ApiError> {
+    crate::api::authorize_request(&headers, &state).await?;
+    let query = client_scope(&headers, &state, ScopeQuery::default()).await?;
+    let mut memory = state.workspace_agent.memory.lock().await;
+    let mut next = memory.clone();
+    let conversation = query
+        .conversation_id
+        .as_ref()
+        .and_then(|id| next.conversations.get_mut(id))
+        .ok_or_else(|| failure("Select an assistant conversation first".into()))?;
+    conversation.mode = input.assistant_mode;
+    state.workspace_agent.save(&next).await.map_err(failure)?;
+    *memory = next;
+    Ok(Json(ApiResponse {
+        data: json!({"assistant_mode": input.assistant_mode}),
+    }))
 }
 
 async fn approval_mode(

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{Mutex, RwLock, broadcast, mpsc, oneshot},
+    sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch},
     task::AbortHandle,
 };
 use uuid::Uuid;
@@ -29,7 +29,7 @@ tokio::task_local! {
 }
 
 use crate::{
-    adapter::ProviderRegistry,
+    adapter::{OpenCodeTurnReply, ProviderActivity, ProviderRegistry},
     bridge_settings::{BridgeSettings, BridgeSettingsStore},
     client_auth_store::ClientAuthStore,
     debug_log,
@@ -50,17 +50,47 @@ use crate::{
     push::PushService,
     secret_store::SecretStore,
     session_domain::{
-        ActivityKind, AgentProjection, ArtifactKind, CreateTurnCommand, CreateTurnResult,
-        DomainMessage, DomainSessionStatus, EntityState, MessagePurpose, SessionDomainEvent,
-        SessionState, SteerTurnCommand, SteerTurnResult, TurnStatus,
+        ActivityKind, ActivityUpdate, AgentProjection, ArtifactKind, CreateTurnCommand,
+        CreateTurnResult, DomainMessage, DomainSessionStatus, EntityState, MessagePurpose,
+        SessionDomainEvent, SessionState, StartTurnResult, SteerTurnCommand, SteerTurnResult,
+        TurnStatus,
     },
     session_domain_store::{DomainStoreError, SessionDomainStore},
+    session_status::BackgroundProcesses,
     session_store::project_id_for_path,
 };
+
+fn provider_activity_id(session_id: &str, turn_id: &str, key: &str) -> String {
+    let digest = Sha256::digest(format!("{session_id}\0{turn_id}\0{key}").as_bytes());
+    format!("provider:{digest:x}")
+}
+
+fn provider_activity_updates(
+    session_id: &str,
+    turn_id: &str,
+    activities: impl IntoIterator<Item = ProviderActivity>,
+) -> Vec<ActivityUpdate> {
+    activities
+        .into_iter()
+        .filter_map(|activity| {
+            let key = activity.correlation_key.as_deref()?;
+            Some(ActivityUpdate {
+                id: provider_activity_id(session_id, turn_id, key),
+                kind: activity.kind,
+                state: activity.state,
+                title: activity.title,
+                primary: None,
+                secondary: Vec::new(),
+                payload: activity.payload,
+            })
+        })
+        .collect()
+}
 
 #[derive(Default)]
 struct SessionRuntimeState {
     current_turn_id: Option<String>,
+    background_processes: Weak<StdMutex<BackgroundProcesses>>,
     provider_session_ref: Option<String>,
     /// The codex model_provider name used when creating the current thread.
     /// Stored so we can resume with the same provider (codex binds threads to providers).
@@ -73,6 +103,7 @@ struct SessionRuntimeState {
     /// The model used when creating the current Claude session.
     claude_model: Option<String>,
     pending_approval: Option<ApprovalRequest>,
+    submitted_approval: Option<(String, ApprovalChoice)>,
     last_resolved_approval_request_id: Option<String>,
     approval_tx: Option<mpsc::UnboundedSender<ApprovalChoice>>,
     cancel_tx: Option<mpsc::UnboundedSender<()>>,
@@ -87,6 +118,7 @@ struct SessionRuntimeState {
 struct PendingPiExtensionUi {
     request: PiExtensionUiRequest,
     sender: oneshot::Sender<PiExtensionUiResponseInput>,
+    turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,6 +147,20 @@ struct PersistedSessionMetadata {
     sessions: HashMap<String, PersistedSessionMetadataEntry>,
     #[serde(default)]
     projects: HashMap<String, ProjectSummary>,
+}
+
+impl PersistedSessionMetadata {
+    fn restore_session_creations(&mut self, store: &SessionDomainStore) -> Result<(), String> {
+        for (session, project) in store.session_creations()? {
+            self.projects.entry(project.id.clone()).or_insert(project);
+            self.sessions
+                .entry(session.id.clone())
+                .or_default()
+                .session
+                .get_or_insert(session);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -152,12 +198,14 @@ impl SessionRuntimeState {
         });
         Self {
             current_turn_id: None,
+            background_processes: Weak::new(),
             provider_session_ref: value.provider_session_ref,
             codex_provider_name: value.codex_provider_name,
             codex_model: value.codex_model,
             claude_provider_id: value.claude_provider_id,
             claude_model: value.claude_model,
             pending_approval,
+            submitted_approval: None,
             last_resolved_approval_request_id: None,
             approval_tx: None,
             cancel_tx: None,
@@ -227,15 +275,33 @@ struct AggregatedListCache {
     project_sessions: HashMap<String, Vec<SessionSummary>>,
     projects_by_id: HashMap<String, ProjectSummary>,
     sessions_by_id: HashMap<String, SessionSummary>,
+    native_titles: HashMap<String, String>,
 }
+
+#[derive(PartialEq, Eq)]
+enum NativeArchiveRevision {
+    Codex(Vec<(String, Option<String>)>),
+    Pi(u64),
+}
+
+#[derive(PartialEq, Eq)]
+struct NativeHistoryPosition {
+    archive: NativeArchiveRevision,
+    active_turn_id: Option<String>,
+}
+
+type NativeHistoryPoll = Arc<Mutex<Option<NativeHistoryPosition>>>;
 
 pub struct AppState {
     pub(crate) workspace_agent: Arc<crate::workspace_agent::WorkspaceAgent>,
+    pub(crate) agent_resources: crate::agent_resources::Store,
     projects: RwLock<HashMap<String, ProjectSummary>>,
     sessions: RwLock<HashMap<String, SessionSummary>>,
     session_title_overrides: RwLock<HashMap<String, String>>,
     unread_message_ids: RwLock<HashMap<String, String>>,
-    messages: RwLock<HashMap<String, Vec<ChatMessage>>>,
+    messages: RwLock<HashMap<String, Arc<Vec<ChatMessage>>>>,
+    native_history_polls: Mutex<HashMap<String, NativeHistoryPoll>>,
+    native_title_catalog_revision: Mutex<Option<HashMap<AgentKind, Option<u64>>>>,
     session_diffs: RwLock<HashMap<String, Vec<SessionDiffEvent>>>,
     metadata_writes: Arc<MetadataWriteState>,
     client_message_results: RwLock<HashMap<(String, String), (ChatMessage, ChatMessage)>>,
@@ -247,10 +313,14 @@ pub struct AppState {
     pi_extension_commands: StdMutex<HashMap<String, Vec<PiExtensionCommand>>>,
     event_tx: broadcast::Sender<SequencedSessionEvent>,
     event_stream: StdMutex<EventStreamState>,
+    stream_snapshots: StreamSnapshotState,
+    session_stream_shutdown: watch::Sender<bool>,
     providers: ProviderRegistry,
-    settings: BridgeSettingsStore,
+    settings: Arc<BridgeSettingsStore>,
     client_auth: ClientAuthStore,
     pub(crate) relay: Option<Arc<omni_relay_connector::Host>>,
+    pub(crate) relay_owner_hash: Option<String>,
+    pub(crate) desktop_access_hash: Option<String>,
     secret_store: SecretStore,
     push: PushService,
     session_domain: Arc<SessionDomainStore>,
@@ -258,6 +328,7 @@ pub struct AppState {
     pub(crate) runtime_plugins: Arc<crate::runtime_plugin::RuntimePluginStore>,
     pub(crate) acceptance: Arc<crate::acceptance::AcceptanceStore>,
     pub(crate) project_runtimes: Arc<crate::project_runtime::ProjectRuntimeStore>,
+    pub(crate) agent_runtime_processes: Arc<crate::agent_runtime_plugins::RuntimeProcessManager>,
     pub(crate) desktop_gateway: crate::desktop_gateway::DesktopGateway,
     runtime_store_path: PathBuf,
     session_metadata_store_path: PathBuf,
@@ -282,6 +353,28 @@ struct MetadataWriteState {
     worker_started: AtomicBool,
 }
 
+/// Coalesces streamed assistant text before it reaches the event log and the
+/// domain store. Providers emit one snapshot per token chunk; projecting each
+/// chunk rewrites the whole turn/session row, appends an AG-UI frame and
+/// broadcasts a full turn snapshot. Trailing-edge coalescing bounds that cost
+/// while keeping the first chunk immediate and every structural boundary
+/// ordered after the text that preceded it.
+#[derive(Default)]
+struct StreamSnapshotState {
+    slots: StdMutex<HashMap<String, StreamSnapshotSlot>>,
+    notify: tokio::sync::Notify,
+    worker_started: AtomicBool,
+}
+
+struct StreamSnapshotSlot {
+    message_id: String,
+    turn_id: Option<String>,
+    pending: Option<String>,
+    last_emitted: String,
+    next_flush: tokio::time::Instant,
+    last_touch: tokio::time::Instant,
+}
+
 pub enum EventReplay {
     Events(Vec<SequencedSessionEvent>),
     SyncRequired,
@@ -304,6 +397,8 @@ impl AppState {
     const METADATA_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
     const MAX_PERSISTED_DIFF_CHARS: usize = 200_000;
     const STALE_RUNNING_SESSION_DAYS: i64 = 7;
+    const STREAM_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(80);
+    const STREAM_SNAPSHOT_IDLE_EVICTION: Duration = Duration::from_secs(300);
 
     /// Stable on-disk Pi transcript location for a bridge session.
     ///
@@ -351,16 +446,20 @@ impl AppState {
     ) -> Self {
         let (event_tx, _) = broadcast::channel(512);
         let persisted_runtime = load_persisted_runtime(&runtime_store_path).await;
-        let persisted_metadata =
+        let mut persisted_metadata =
             load_persisted_session_metadata(&session_metadata_store_path).await;
         let session_domain = Arc::new(
             SessionDomainStore::open(&domain_store_path(&session_metadata_store_path))
                 .expect("session domain store should open"),
         );
+        persisted_metadata
+            .restore_session_creations(&session_domain)
+            .expect("session creations should restore");
         let runtime_plugins = Arc::new(crate::runtime_plugin::RuntimePluginStore::new(
             session_metadata_store_path.with_extension("acceptance"),
             crate::runtime_plugin::RuntimeConfig::from_env(),
         ));
+        let settings = Arc::new(BridgeSettingsStore::load_from_path(settings_path).await);
         let state = Self {
             workspace_agent: Arc::new(
                 crate::workspace_agent::WorkspaceAgent::open(
@@ -410,10 +509,12 @@ impl AppState {
                     .filter_map(|(id, entry)| {
                         let mut messages = entry.user_messages.clone();
                         messages.extend(entry.system_messages.clone());
-                        (!messages.is_empty()).then(|| (id.clone(), messages))
+                        (!messages.is_empty()).then(|| (id.clone(), Arc::new(messages)))
                     })
                     .collect(),
             ),
+            native_history_polls: Mutex::new(HashMap::new()),
+            native_title_catalog_revision: Mutex::new(None),
             session_diffs: RwLock::new(
                 persisted_metadata
                     .sessions
@@ -441,10 +542,13 @@ impl AppState {
                 next_event_id: 1,
                 log: VecDeque::new(),
             }),
-            providers: ProviderRegistry::new(),
-            settings: BridgeSettingsStore::load_from_path(settings_path).await,
+            session_stream_shutdown: watch::Sender::new(false),
+            providers: ProviderRegistry::with_settings(Arc::clone(&settings)),
+            settings,
             client_auth: ClientAuthStore::load().await,
             relay: None,
+            relay_owner_hash: None,
+            desktop_access_hash: None,
             secret_store: SecretStore::load().await,
             push: PushService::new(),
             session_domain,
@@ -454,6 +558,9 @@ impl AppState {
             project_runtimes: Arc::new(crate::project_runtime::ProjectRuntimeStore::new(
                 &runtime_plugins,
             )),
+            agent_runtime_processes: Arc::new(
+                crate::agent_runtime_plugins::RuntimeProcessManager::new(),
+            ),
             runtime_plugins,
             desktop_gateway: crate::desktop_gateway::DesktopGateway::default(),
             pi_plugins: crate::pi_plugin_store::PiPluginStore::new(pi_plugin_store_path(
@@ -461,6 +568,10 @@ impl AppState {
             )),
             runtime_store_path,
             session_metadata_store_path: session_metadata_store_path.clone(),
+            stream_snapshots: StreamSnapshotState::default(),
+            agent_resources: crate::agent_resources::Store::new(
+                session_metadata_store_path.with_extension("agent-resources.json"),
+            ),
         };
         state.ensure_domain_sessions().await;
         if let Err(error) = state.recover_domain_active_turns().await {
@@ -479,12 +590,15 @@ impl AppState {
     ) -> Self {
         let (event_tx, _) = broadcast::channel(512);
         let persisted_runtime = load_persisted_runtime(&runtime_store_path).await;
-        let persisted_metadata =
+        let mut persisted_metadata =
             load_persisted_session_metadata(&session_metadata_store_path).await;
         let session_domain = Arc::new(
             SessionDomainStore::open(&domain_store_path(&session_metadata_store_path))
                 .expect("session domain store should open"),
         );
+        persisted_metadata
+            .restore_session_creations(&session_domain)
+            .expect("session creations should restore");
         let runtime_plugins = Arc::new(crate::runtime_plugin::RuntimePluginStore::new(
             session_metadata_store_path.with_extension("acceptance"),
             crate::runtime_plugin::RuntimeConfig::from_env(),
@@ -538,10 +652,12 @@ impl AppState {
                     .filter_map(|(id, entry)| {
                         let mut messages = entry.user_messages.clone();
                         messages.extend(entry.system_messages.clone());
-                        (!messages.is_empty()).then(|| (id.clone(), messages))
+                        (!messages.is_empty()).then(|| (id.clone(), Arc::new(messages)))
                     })
                     .collect(),
             ),
+            native_history_polls: Mutex::new(HashMap::new()),
+            native_title_catalog_revision: Mutex::new(None),
             session_diffs: RwLock::new(
                 persisted_metadata
                     .sessions
@@ -569,10 +685,13 @@ impl AppState {
                 next_event_id: 1,
                 log: VecDeque::new(),
             }),
+            session_stream_shutdown: watch::Sender::new(false),
             providers,
-            settings: BridgeSettingsStore::load_from_path(settings_path).await,
+            settings: Arc::new(BridgeSettingsStore::load_from_path(settings_path).await),
             client_auth: ClientAuthStore::load().await,
             relay: None,
+            relay_owner_hash: None,
+            desktop_access_hash: None,
             secret_store: SecretStore::load().await,
             push: PushService::new(),
             session_domain,
@@ -582,6 +701,9 @@ impl AppState {
             project_runtimes: Arc::new(crate::project_runtime::ProjectRuntimeStore::new(
                 &runtime_plugins,
             )),
+            agent_runtime_processes: Arc::new(
+                crate::agent_runtime_plugins::RuntimeProcessManager::new(),
+            ),
             runtime_plugins,
             desktop_gateway: crate::desktop_gateway::DesktopGateway::default(),
             pi_plugins: crate::pi_plugin_store::PiPluginStore::new(pi_plugin_store_path(
@@ -589,6 +711,10 @@ impl AppState {
             )),
             runtime_store_path,
             session_metadata_store_path: session_metadata_store_path.clone(),
+            stream_snapshots: StreamSnapshotState::default(),
+            agent_resources: crate::agent_resources::Store::new(
+                session_metadata_store_path.with_extension("agent-resources.json"),
+            ),
         };
         state.ensure_domain_sessions().await;
         if let Err(error) = state.recover_domain_active_turns().await {
@@ -605,16 +731,20 @@ impl AppState {
     ) -> anyhow::Result<Self> {
         let (event_tx, _) = broadcast::channel(512);
         let persisted_runtime = load_persisted_runtime(&runtime_store_path).await;
-        let persisted_metadata =
+        let mut persisted_metadata =
             load_persisted_session_metadata(&session_metadata_store_path).await;
         let session_domain = Arc::new(
             SessionDomainStore::open(&domain_store_path(&session_metadata_store_path))
                 .map_err(anyhow::Error::msg)?,
         );
+        persisted_metadata
+            .restore_session_creations(&session_domain)
+            .map_err(anyhow::Error::msg)?;
         let runtime_plugins = Arc::new(crate::runtime_plugin::RuntimePluginStore::new(
             session_metadata_store_path.with_extension("acceptance"),
             crate::runtime_plugin::RuntimeConfig::from_env(),
         ));
+        let settings = Arc::new(BridgeSettingsStore::load_from_path_strict(settings_path).await?);
         let state = Self {
             workspace_agent: Arc::new(
                 crate::workspace_agent::WorkspaceAgent::open(
@@ -664,10 +794,12 @@ impl AppState {
                     .filter_map(|(id, entry)| {
                         let mut messages = entry.user_messages.clone();
                         messages.extend(entry.system_messages.clone());
-                        (!messages.is_empty()).then(|| (id.clone(), messages))
+                        (!messages.is_empty()).then(|| (id.clone(), Arc::new(messages)))
                     })
                     .collect(),
             ),
+            native_history_polls: Mutex::new(HashMap::new()),
+            native_title_catalog_revision: Mutex::new(None),
             session_diffs: RwLock::new(
                 persisted_metadata
                     .sessions
@@ -695,10 +827,13 @@ impl AppState {
                 next_event_id: 1,
                 log: VecDeque::new(),
             }),
-            providers: ProviderRegistry::new(),
-            settings: BridgeSettingsStore::load_from_path_strict(settings_path).await?,
+            session_stream_shutdown: watch::Sender::new(false),
+            providers: ProviderRegistry::with_settings(Arc::clone(&settings)),
+            settings,
             client_auth: ClientAuthStore::load().await,
             relay: None,
+            relay_owner_hash: None,
+            desktop_access_hash: None,
             secret_store: SecretStore::load().await,
             push: PushService::new(),
             session_domain,
@@ -708,6 +843,9 @@ impl AppState {
             project_runtimes: Arc::new(crate::project_runtime::ProjectRuntimeStore::new(
                 &runtime_plugins,
             )),
+            agent_runtime_processes: Arc::new(
+                crate::agent_runtime_plugins::RuntimeProcessManager::new(),
+            ),
             runtime_plugins,
             desktop_gateway: crate::desktop_gateway::DesktopGateway::default(),
             pi_plugins: crate::pi_plugin_store::PiPluginStore::new(pi_plugin_store_path(
@@ -715,6 +853,10 @@ impl AppState {
             )),
             runtime_store_path,
             session_metadata_store_path: session_metadata_store_path.clone(),
+            stream_snapshots: StreamSnapshotState::default(),
+            agent_resources: crate::agent_resources::Store::new(
+                session_metadata_store_path.with_extension("agent-resources.json"),
+            ),
         };
         state.ensure_domain_sessions().await;
         state
@@ -751,6 +893,8 @@ impl AppState {
             .interrupt_active_turns()?
             .into_iter()
             .collect::<HashSet<_>>();
+        self.reconcile_unconfirmed_codex_turns(None).await?;
+        self.reconcile_unconfirmed_opencode_turns(None).await?;
         let legacy_active_session_ids = self
             .sessions
             .read()
@@ -778,6 +922,7 @@ impl AppState {
             } else {
                 match domain_state.session.status {
                     DomainSessionStatus::Idle => SessionStatus::Idle,
+                    DomainSessionStatus::Interrupted => SessionStatus::Interrupted,
                     DomainSessionStatus::Failed => SessionStatus::Failed,
                     DomainSessionStatus::Running | DomainSessionStatus::AwaitingApproval => {
                         continue;
@@ -828,6 +973,258 @@ impl AppState {
         Ok(())
     }
 
+    async fn reconcile_unconfirmed_codex_turns(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let mut candidates = self.session_domain.unconfirmed_native_turns(session_id)?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        {
+            let runtime = self.runtime.lock().await;
+            candidates.retain(|candidate| {
+                runtime.get(&candidate.session_id).is_none_or(|entry| {
+                    entry.current_turn_id.as_ref() != Some(&candidate.turn_id)
+                        || !entry.turn_in_flight
+                })
+            });
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let archive =
+            tokio::task::spawn_blocking(crate::session_store::load_session_catalog_summary)
+                .await
+                .map_err(|error| error.to_string())?;
+        let home = crate::adapter::codex_home_dir();
+        for candidate in candidates {
+            // A coordinated writer check may hold a home-wide lock. Commit
+            // each result before checking another thread in the same home.
+            let outcome = if let Some(path) = archive.session_files.get(&candidate.thread_id) {
+                let path = path.clone();
+                let home = home.clone();
+                let thread_id = candidate.thread_id.clone();
+                let native_turn_id = candidate.native_turn_id.clone();
+                let client_message_id = candidate.client_message_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::session_store::reconcile_codex_handoff(
+                        &home,
+                        &path,
+                        &thread_id,
+                        native_turn_id.as_deref(),
+                        client_message_id.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|error| error.to_string())?
+            } else {
+                None
+            };
+            let session = candidate.session_id;
+            let turn = candidate.turn_id;
+            if self.session_domain.active_turn_id(&session)?.as_deref() != Some(&turn) {
+                continue;
+            }
+            if let Some((native_turn_id, outcome, _writer_guard)) = outcome {
+                if candidate.native_turn_id.is_none() {
+                    self.session_domain.bind_native_turn(
+                        &session,
+                        &turn,
+                        &candidate.thread_id,
+                        &native_turn_id,
+                    )?;
+                }
+                self.session_domain.project_agent_event(
+                    &session,
+                    &turn,
+                    AgentProjection::RecoveredCodexOutcome {
+                        status: outcome.status,
+                        final_text: outcome.final_text,
+                        error: outcome.error,
+                    },
+                )?;
+                continue;
+            }
+            let is_unknown = self
+                .session_domain
+                .event_snapshot(&session, Some(&turn))?
+                .and_then(|(_, turn)| turn)
+                .and_then(|turn| turn.execution)
+                .is_some_and(|execution| {
+                    execution.phase == crate::execution_health::ExecutionPhase::Unconfirmed
+                });
+            if !is_unknown
+                && let Err(error) = self.session_domain.project_agent_event(
+                    &session,
+                    &turn,
+                    AgentProjection::ExecutionCheck {
+                        phase: Some(crate::execution_health::ExecutionPhase::Unconfirmed),
+                        checking: false,
+                        error: Some(
+                            "The execution tool closed before its outcome could be saved".into(),
+                        ),
+                    },
+                )
+                && self.session_domain.active_turn_id(&session)?.as_deref() == Some(&turn)
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_unconfirmed_opencode_turns(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let mut candidates = self.session_domain.unconfirmed_opencode_turns(session_id)?;
+        {
+            let runtime = self.runtime.lock().await;
+            candidates.retain(|candidate| {
+                runtime.get(&candidate.session_id).is_none_or(|entry| {
+                    entry.current_turn_id.as_ref() != Some(&candidate.turn_id)
+                        || !entry.turn_in_flight
+                })
+            });
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let observed = tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .map(|candidate| {
+                    let outcome = crate::adapter::opencode_handoff_outcome(
+                        &candidate.database_path,
+                        &candidate.runtime_session_id,
+                        &candidate.input_id,
+                    );
+                    (candidate, outcome)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        for (candidate, outcome) in observed {
+            let session = &candidate.session_id;
+            let turn = &candidate.turn_id;
+            let (outcome, tools) = match outcome {
+                Ok(OpenCodeTurnReply::Completed { text, tools }) => (Ok(text), tools),
+                Ok(OpenCodeTurnReply::Failed { reason, tools }) => (Err(reason), tools),
+                pending => {
+                    if let Err(error) = pending {
+                        debug_log!("[opencode] unable to read history for {session}: {error}");
+                    }
+                    let is_unknown = self
+                        .session_domain
+                        .event_snapshot(session, Some(turn))?
+                        .and_then(|(_, turn)| turn)
+                        .and_then(|turn| turn.execution)
+                        .is_some_and(|execution| {
+                            execution.phase == crate::execution_health::ExecutionPhase::Unconfirmed
+                        });
+                    if !is_unknown
+                        && self.session_domain.active_turn_id(session)?.as_deref() == Some(turn)
+                        && let Err(error) = self.session_domain.project_agent_event(
+                            session,
+                            turn,
+                            AgentProjection::ExecutionCheck {
+                                phase: Some(crate::execution_health::ExecutionPhase::Unconfirmed),
+                                checking: false,
+                                error: Some(
+                                    "OpenCode closed before its outcome could be saved".into(),
+                                ),
+                            },
+                        )
+                        && self.session_domain.active_turn_id(session)?.as_deref() == Some(turn)
+                    {
+                        return Err(error);
+                    }
+                    continue;
+                }
+            };
+            self.session_domain.project_agent_event(
+                session,
+                turn,
+                AgentProjection::RecoveredOpenCodeOutcome {
+                    reply_id: candidate.reply_id,
+                    activities: provider_activity_updates(
+                        session,
+                        turn,
+                        crate::adapter::opencode_tool_activities(tools),
+                    ),
+                    outcome,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_codex_terminal_activity(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let candidates = self.session_domain.codex_terminal_checks(session_id)?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let sessions = {
+            let runtime = self.runtime.lock().await;
+            candidates
+                .into_iter()
+                .filter(|session_id| {
+                    runtime
+                        .get(session_id)
+                        .is_none_or(|entry| !entry.turn_in_flight)
+                })
+                .map(|session_id| {
+                    let thread_id = runtime
+                        .get(&session_id)
+                        .and_then(|entry| entry.provider_session_ref.clone())
+                        .unwrap_or_else(|| session_id.clone());
+                    (session_id, thread_id)
+                })
+                .collect::<Vec<_>>()
+        };
+        let observed = tokio::task::spawn_blocking(move || {
+            let mut archive = None;
+            let home = crate::adapter::codex_home_dir();
+            sessions
+                .into_iter()
+                .filter_map(|(session_id, thread_id)| {
+                    let writer = crate::session_store::codex_writer_state(&home, &thread_id);
+                    // On lock-aware Codex versions a verified free lock also
+                    // covers a killed terminal that never wrote its final event.
+                    let busy = writer.or_else(|| {
+                        archive
+                            .get_or_insert_with(crate::session_store::load_session_catalog_summary)
+                            .session_files
+                            .get(&thread_id)
+                            .and_then(|path| {
+                                if crate::session_store::codex_idle_writer_guard(
+                                    &home, path, &thread_id,
+                                )
+                                .is_some()
+                                {
+                                    Some(false)
+                                } else {
+                                    crate::session_store::codex_terminal_busy(path, &thread_id)
+                                }
+                            })
+                    });
+                    busy.map(|busy| (session_id, busy))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        for (session_id, busy) in observed {
+            self.session_domain.set_terminal_busy(&session_id, busy)?;
+        }
+        Ok(())
+    }
+
     pub async fn client_token_matches(&self, client_id: &str, token: &str) -> bool {
         if client_id == omni_relay_connector::UPSTREAM_CLIENT_ID {
             return self
@@ -847,12 +1244,11 @@ impl AppState {
             return Err("client_id is required".to_string());
         }
 
-        if let Some(record) = self.client_auth.find_approved_by_client_id(client_id).await {
-            return Ok(record);
-        }
-
         let now = Utc::now();
         let record = ClientAuthRecord {
+            device_kind: input
+                .device_kind
+                .filter(|kind| matches!(kind.as_str(), "phone" | "tablet" | "laptop" | "desktop")),
             request_id: Uuid::new_v4().to_string(),
             client_id: client_id.to_string(),
             device_name: input
@@ -872,6 +1268,13 @@ impl AppState {
 
     pub async fn get_client_auth_request(&self, request_id: &str) -> Option<ClientAuthRecord> {
         self.client_auth.get(request_id).await
+    }
+
+    pub async fn withdraw_client_auth_request(
+        &self,
+        request_id: &str,
+    ) -> anyhow::Result<ClientAuthRecord> {
+        self.client_auth.withdraw(request_id).await
     }
 
     #[cfg(test)]
@@ -899,32 +1302,133 @@ impl AppState {
         self.settings.get().await
     }
 
+    pub(crate) async fn agent_runtime_settings(&self) -> BridgeSettings {
+        let mut settings = self.bridge_settings().await;
+        crate::agent_runtime_plugins::merge_acp_servers(&mut settings);
+        settings
+    }
+
+    pub(crate) async fn native_agent_launch(
+        &self,
+        kind: AgentKind,
+    ) -> anyhow::Result<Option<crate::agent_runtime_plugins::NativeLaunch>> {
+        crate::agent_runtime_plugins::native_launch(&self.settings.get().await, kind)
+    }
+
+    pub(crate) async fn native_agent_launch_for_session(
+        &self,
+        kind: AgentKind,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Option<crate::agent_runtime_plugins::NativeLaunch>> {
+        if let Some(session_id) = session_id
+            && let Some(id) = self
+                .session_domain
+                .runtime_plugin_id(session_id)
+                .map_err(anyhow::Error::msg)?
+        {
+            let settings = self.settings.get().await;
+            if crate::agent_runtime_plugins::adapter_plugin_enabled(&settings, &id) {
+                return Ok(crate::agent_runtime_plugins::native_cli_for_adapter(kind));
+            }
+            return crate::agent_runtime_plugins::launch_for_plugin(&settings, &id, kind).map(Some);
+        }
+        let settings = self.settings.get().await;
+        if let Some(id) = crate::agent_runtime_plugins::native_id(kind)
+            && crate::agent_runtime_plugins::adapter_plugin_enabled(&settings, id)
+        {
+            return Ok(crate::agent_runtime_plugins::native_cli_for_adapter(kind));
+        }
+        crate::agent_runtime_plugins::native_launch(&settings, kind)
+    }
+
+    pub(crate) fn session_runtime_plugin_id(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, String> {
+        self.session_domain.runtime_plugin_id(session_id)
+    }
+
+    pub(crate) async fn acquire_agent_runtime_process(
+        &self,
+        session_id: &str,
+        kind: AgentKind,
+    ) -> crate::agent_runtime_plugins::RuntimeProcessLease {
+        self.acquire_agent_runtime_process_until(session_id, kind, std::future::pending())
+            .await
+            .expect("a pending cancellation future never completes")
+    }
+
+    pub(crate) async fn acquire_agent_runtime_process_until<F>(
+        &self,
+        session_id: &str,
+        kind: AgentKind,
+        cancel: F,
+    ) -> Option<crate::agent_runtime_plugins::RuntimeProcessLease>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let settings = self.settings.get().await;
+        let session_plugin_id = self
+            .session_domain
+            .runtime_plugin_id(session_id)
+            .ok()
+            .flatten();
+        let id =
+            crate::agent_runtime_plugins::policy_id_for_session(kind, session_plugin_id.as_deref());
+        let policy = crate::agent_runtime_plugins::policy_for(&settings, &id);
+        self.agent_runtime_processes
+            .acquire_until(id, policy, cancel)
+            .await
+    }
+
     pub async fn update_bridge_settings(
         &self,
         input: crate::bridge_settings::BridgeSettingsInput,
     ) -> Result<BridgeSettings, String> {
-        // Validate model_providers before applying
-        if let Some(ref providers) = input.model_providers {
-            crate::bridge_settings::validate_model_providers(providers)?;
-        }
         if let Some(ref servers) = input.acp_servers {
             crate::bridge_settings::validate_acp_servers(servers)?;
         }
+        if let Some(ref policy) = input.agent_runtime_policy {
+            crate::bridge_settings::validate_agent_runtime_policy(policy)?;
+        }
+        if let Some(ref overrides) = input.agent_runtime_policy_overrides {
+            for (id, policy) in overrides {
+                if id.trim().is_empty() {
+                    return Err("agent runtime policy override id must not be empty".into());
+                }
+                crate::bridge_settings::validate_agent_runtime_policy(policy)?;
+            }
+        }
 
-        self.settings
-            .update(|settings| {
+        let settings = self
+            .settings
+            .try_update(|settings| {
                 if let Some(ai_approval) = input.ai_approval {
                     settings.ai_approval = ai_approval;
                 }
                 if let Some(model_providers) = input.model_providers {
+                    crate::bridge_settings::validate_model_provider_update(
+                        &model_providers,
+                        &settings.model_providers,
+                    )
+                    .map_err(anyhow::Error::msg)?;
                     settings.model_providers = model_providers;
                 }
                 if let Some(acp_servers) = input.acp_servers {
                     settings.acp_servers = acp_servers;
                 }
+                if let Some(agent_runtime_policy) = input.agent_runtime_policy {
+                    settings.agent_runtime_policy = agent_runtime_policy;
+                }
+                if let Some(agent_runtime_policy_overrides) = input.agent_runtime_policy_overrides {
+                    settings.agent_runtime_policy_overrides = agent_runtime_policy_overrides;
+                }
+                Ok(())
             })
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.agent_runtime_processes.refresh_limits(&settings);
+        Ok(settings)
     }
 
     pub fn settings_store(&self) -> &BridgeSettingsStore {
@@ -1034,9 +1538,11 @@ impl AppState {
         &self,
         session: &SessionSummary,
     ) -> Option<String> {
-        if session.agent == AgentKind::Pi {
-            return crate::session_store::file_fingerprint(&self.pi_session_path(&session.id))
-                .map(|value| format!("pi:{value}"));
+        if session.agent == AgentKind::Pi
+            && let Some(value) =
+                crate::session_store::file_fingerprint(&self.pi_session_path(&session.id))
+        {
+            return Some(format!("pi:{value}"));
         }
         let provider = self.provider_for_agent(session.agent)?;
         let mut ids = vec![session.id.clone()];
@@ -1102,18 +1608,29 @@ impl AppState {
     }
 
     pub async fn list_sessions(&self) -> Vec<SessionSummary> {
+        let cache = self.ensure_list_cache().await;
         let mut sessions = self
             .with_runtime_approvals(
-                self.overlay_persisted_session_titles(self.ensure_list_cache().await.sessions)
+                self.overlay_session_titles(cache.sessions, &cache.native_titles)
                     .await,
             )
             .await;
         self.annotate_codex_profiles(&mut sessions);
+        sessions.retain(|session| self.accepted_requirement_session(&session.id));
         sessions
     }
 
     pub fn codex_profile_summaries(&self) -> Vec<ProfileSummary> {
         crate::session_store::codex_profile_summaries()
+    }
+
+    fn accepted_requirement_session(&self, id: &str) -> bool {
+        !crate::models::is_workspace_requirement_session_id(id)
+            || self.session_domain.has_turns(id).unwrap_or(true)
+    }
+
+    pub(crate) fn app_created_sessions(&self) -> Result<HashSet<String>, String> {
+        self.session_domain.app_created_sessions()
     }
 
     pub async fn list_codex_session_summaries(
@@ -1156,7 +1673,9 @@ impl AppState {
             }
         }
         items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        let items = self.overlay_persisted_session_titles(items).await;
+        let items = self
+            .overlay_session_titles(items, &cache.native_titles)
+            .await;
         let mut items = self.with_runtime_approvals(items).await;
         self.annotate_codex_profiles(&mut items);
         Some(items)
@@ -1185,7 +1704,15 @@ impl AppState {
     }
 
     async fn with_runtime_approval(&self, mut session: SessionSummary) -> SessionSummary {
-        session = self.overlay_persisted_session_title(session).await;
+        session.title = self
+            .display_session_title(
+                &session.id,
+                &session.project_id,
+                session.agent,
+                &session.title,
+                None,
+            )
+            .await;
         let is_local_session = self.sessions.read().await.contains_key(&session.id);
         let runtime = self.runtime.lock().await;
         let session_id = session.id.clone();
@@ -1193,46 +1720,79 @@ impl AppState {
         session
     }
 
-    async fn overlay_persisted_session_titles(
+    async fn overlay_session_titles(
         &self,
-        sessions: Vec<SessionSummary>,
+        mut sessions: Vec<SessionSummary>,
+        native_titles: &HashMap<String, String>,
     ) -> Vec<SessionSummary> {
-        let mut updated = Vec::with_capacity(sessions.len());
-        for session in sessions {
-            updated.push(self.overlay_persisted_session_title(session).await);
+        for session in &mut sessions {
+            self.overlay_session_title(session, native_titles).await;
         }
-        updated
+        sessions
     }
 
-    async fn overlay_persisted_session_title(&self, mut session: SessionSummary) -> SessionSummary {
-        if let Some(title) = self.persisted_session_title(&session.id).await {
-            session.title = title;
+    async fn overlay_session_title(
+        &self,
+        session: &mut SessionSummary,
+        native_titles: &HashMap<String, String>,
+    ) {
+        session.title = self
+            .display_session_title(
+                &session.id,
+                &session.project_id,
+                session.agent,
+                &session.title,
+                native_titles.get(&session.id).map(String::as_str),
+            )
+            .await;
+    }
+
+    async fn display_session_title(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        agent: AgentKind,
+        title: &str,
+        native_title: Option<&str>,
+    ) -> String {
+        if let Some(title) = self.persisted_session_title(session_id).await {
+            return title;
+        }
+        if let Some(title) = native_title {
+            return title.to_owned();
+        }
+        if agent == AgentKind::ClaudeCode && title.contains("<paste") {
+            return crate::claude_store::claude_title(title);
+        }
+        let is_project_default = self
+            .projects
+            .read()
+            .await
+            .get(project_id)
+            .is_some_and(|project| title == format!("{} 会话", project.name));
+        if !is_project_default
+            && !crate::workspace_agent::is_placeholder_title(title)
+            && title != session_id
+        {
+            return title.to_owned();
+        }
+        if let Ok(Some(input)) = self.session_domain.first_session_input(session_id)
+            && !input.trim().is_empty()
+        {
+            return message_title(&input);
+        }
+        let fallback = self
+            .workspace_agent
+            .fallback_title(session_id, if is_project_default { "" } else { title })
+            .await;
+        if fallback.is_empty() {
+            title.to_owned()
         } else {
-            let is_project_default = self
-                .projects
-                .read()
-                .await
-                .get(&session.project_id)
-                .is_some_and(|project| session.title == format!("{} 会话", project.name));
-            let title = self
-                .workspace_agent
-                .fallback_title(
-                    &session.id,
-                    if is_project_default {
-                        ""
-                    } else {
-                        &session.title
-                    },
-                )
-                .await;
-            if !title.is_empty() {
-                session.title = title;
-            }
+            fallback
         }
-        session
     }
 
-    async fn persisted_session_title(&self, session_id: &str) -> Option<String> {
+    pub(crate) async fn persisted_session_title(&self, session_id: &str) -> Option<String> {
         self.session_title_overrides
             .read()
             .await
@@ -1251,6 +1811,12 @@ impl AppState {
             .or_else(|| (!is_local_session).then(|| session.id.clone()));
         if session.pending_approval.is_some() {
             session.status = SessionStatus::AwaitingApproval;
+        } else if matches!(session.status, SessionStatus::Interrupted)
+            && runtime.is_some_and(|entry| entry.turn_in_flight && !entry.interrupted)
+        {
+            // A cancellation that already finished must not leave the stale
+            // interrupted state on a turn that started afterwards.
+            session.status = SessionStatus::Running;
         } else if runtime.map(Self::is_recoverable_runtime).unwrap_or(false)
             || (matches!(session.status, SessionStatus::Running)
                 && runtime.map(Self::is_detached_running).unwrap_or(false))
@@ -1275,8 +1841,13 @@ impl AppState {
         let Some(session) = self.find_session(session_id).await else {
             return None;
         };
-        let provider_messages = if session.agent == AgentKind::Pi {
+        let legacy_pi_messages = if session.agent == AgentKind::Pi {
             self.pi_transcript_messages(session_id).await
+        } else {
+            None
+        };
+        let provider_messages = if legacy_pi_messages.is_some() {
+            legacy_pi_messages
         } else if let Some(provider) = self.provider_for_agent(session.agent) {
             let mut provider_session_ids = vec![session_id.to_string()];
             provider_session_ids.extend(self.provider_session_ref_chain(session_id).await);
@@ -1292,32 +1863,121 @@ impl AppState {
         } else {
             None
         };
-        let mut message_cache = self.messages.write().await;
-        let cached = message_cache.get(session_id).cloned();
-
-        let messages = match (cached, provider_messages) {
-            (Some(local), Some(remote)) => {
-                let merged = MessageProjection::from_sources(session_id, remote, local);
-                message_cache.insert(session_id.to_string(), merged.clone());
-                merged
-            }
-            (Some(local), None) => local,
-            (None, Some(remote)) => {
-                message_cache.insert(session_id.to_string(), remote.clone());
-                remote
-            }
-            (None, None) => Vec::new(),
-        };
-        let failed_user_message_ids = self.failed_domain_user_message_ids(session_id);
-        let messages = messages
-            .into_iter()
-            .filter(|message| {
-                message.role != MessageRole::User || !failed_user_message_ids.contains(&message.id)
+        let archived_inputs = provider_messages
+            .as_ref()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| message.role == MessageRole::User)
+                    .map(|message| {
+                        (
+                            message.id.clone(),
+                            message.content.clone(),
+                            message.created_at,
+                        )
+                    })
+                    .collect::<Vec<_>>()
             })
-            .collect();
+            .unwrap_or_default();
+        let messages = self
+            .merge_cached_messages(session_id, provider_messages)
+            .await;
+        let mut messages = MessageProjection::normalize_provider(session_id, messages);
+        if session.agent == AgentKind::ClaudeCode {
+            messages.retain(|message| {
+                message.role != MessageRole::User
+                    || !crate::claude_store::is_local_command_metadata(&message.content)
+            });
+        }
+        if let Ok(Some(domain)) = self.session_domain.session_state(session_id) {
+            // Failed before dispatch is still a local draft. Inputs accepted by
+            // the provider remain part of the transcript even if execution fails.
+            let unaccepted = domain
+                .turns
+                .iter()
+                .filter(|turn| turn.status == TurnStatus::Failed)
+                .filter(|turn| {
+                    let content = turn.user_message.provider_content();
+                    !archived_inputs.iter().any(|(id, archived, at)| {
+                        *id == turn.user_message.id
+                            || (archived.trim() == content.trim()
+                                && (*at - turn.user_message.created_at).num_seconds().abs() <= 30)
+                    })
+                })
+                .map(|turn| turn.user_message.id.as_str())
+                .collect::<HashSet<_>>();
+            messages.retain(|message| !unaccepted.contains(message.id.as_str()));
+            if session.agent == AgentKind::Codex {
+                let mirror_ids = mirrored_imported_turns(&domain)
+                    .map(|turn| turn.user_message.id.as_str())
+                    .collect::<HashSet<_>>();
+                messages.retain(|message| {
+                    !mirror_ids.contains(message.id.as_str())
+                        && (message.role != MessageRole::Assistant
+                            || !message.content.trim().is_empty())
+                });
+            }
+        }
         Some(sort_messages(messages))
     }
 
+    async fn merge_cached_messages(
+        &self,
+        session_id: &str,
+        provider_messages: Option<Vec<ChatMessage>>,
+    ) -> Vec<ChatMessage> {
+        let mut cached = self.messages.read().await.get(session_id).cloned();
+        let Some(provider_messages) = provider_messages else {
+            return cached.map(Arc::unwrap_or_clone).unwrap_or_default();
+        };
+        let provider_messages = Arc::new(provider_messages);
+        let mut retries = 0;
+        loop {
+            let revision = cached.as_ref().map(Arc::downgrade);
+            let merged = if let Some(cached) = cached {
+                let session_id = session_id.to_owned();
+                let provider_messages = Arc::clone(&provider_messages);
+                Arc::new(
+                    tokio::task::spawn_blocking(move || {
+                        let cached = Arc::unwrap_or_clone(cached);
+                        MessageProjection::from_sources(
+                            &session_id,
+                            (*provider_messages).clone(),
+                            cached,
+                        )
+                    })
+                    .await
+                    .expect("message projection task should complete"),
+                )
+            } else {
+                Arc::clone(&provider_messages)
+            };
+
+            let mut cache = self.messages.write().await;
+            let current = cache.get(session_id);
+            let unchanged = match (&revision, current) {
+                (Some(revision), Some(current)) => revision.as_ptr() == Arc::as_ptr(current),
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged {
+                let previous = cache.insert(session_id.to_owned(), Arc::clone(&merged));
+                drop(cache);
+                drop(previous);
+                return Arc::unwrap_or_clone(merged);
+            }
+            // A continuously streaming turn can update the cache during every
+            // merge. Return a consistent read and leave the newer cache intact.
+            if retries == 2 {
+                drop(cache);
+                return Arc::unwrap_or_clone(merged);
+            }
+            cached = current.cloned();
+            retries += 1;
+        }
+    }
+
+    #[allow(dead_code)]
     async fn pi_transcript_messages(&self, session_id: &str) -> Option<Vec<ChatMessage>> {
         use pi::{
             model::{ContentBlock, UserContent},
@@ -1369,6 +2029,7 @@ impl AppState {
                         return None;
                     }
                     Some(ChatMessage {
+                        assistant_phase: None,
                         id: format!("pi-entry-{}", entry.base.id.as_ref()?),
                         session_id: session_id.into(),
                         role,
@@ -1380,22 +2041,6 @@ impl AppState {
                 })
                 .collect(),
         )
-    }
-
-    fn failed_domain_user_message_ids(&self, session_id: &str) -> HashSet<String> {
-        self.session_domain
-            .session_state(session_id)
-            .ok()
-            .flatten()
-            .map(|state| {
-                state
-                    .turns
-                    .into_iter()
-                    .filter(|turn| turn.status == TurnStatus::Failed)
-                    .map(|turn| turn.user_message.id)
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     pub async fn codex_turn_can_retry(&self, session_id: &str, message_id: &str) -> bool {
@@ -1463,7 +2108,8 @@ impl AppState {
 
     pub async fn get_session(&self, session_id: &str) -> Option<SessionDetail> {
         let session = self.find_session(session_id).await?;
-        let session = self.with_runtime_approval(session).await;
+        let mut session = self.with_runtime_approval(session).await;
+        self.resolve_session_summary_title(&mut session).await;
         let git_status = self
             .find_project(&session.project_id)
             .await
@@ -1484,10 +2130,61 @@ impl AppState {
         })
     }
 
+    pub(crate) async fn session_information(
+        &self,
+        id: &str,
+    ) -> Option<crate::session_information::SessionInformation> {
+        let session = self.find_session(id).await?;
+        let project = self.find_project(&session.project_id).await;
+        let root = project.as_ref().map(|project| project.root_path.as_str());
+        let diffs = self
+            .session_diffs
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        let changed_files = tokio::task::spawn_blocking({
+            let domain = Arc::clone(&self.session_domain);
+            let id = id.to_owned();
+            let root = root.map(str::to_owned);
+            move || {
+                let state = domain.session_state(&id).ok().flatten();
+                let turns = state
+                    .as_ref()
+                    .map_or(&[][..], |state| state.turns.as_slice());
+                crate::session_information::changed_files(turns, &diffs, root.as_deref())
+            }
+        });
+        let repositories = async {
+            match root {
+                Some(root) => crate::session_information::repositories(root).await,
+                None => None,
+            }
+        };
+        let settings = self.settings_store().get().await;
+        let overview_sections = crate::built_in_plugins::overview_sections(root, &settings);
+        let (repositories, overview_sections) = tokio::join!(repositories, overview_sections);
+        let changed_files = changed_files.await.unwrap_or_default();
+        Some(crate::session_information::SessionInformation {
+            repositories,
+            changed_files,
+            overview_sections,
+        })
+    }
+
     /// Runtime approvals read only canonical state. Provider-only archives have
     /// the legacy smart policy until an explicit session setting is saved.
-    pub(crate) async fn session_approval_mode(&self, session_id: &str) -> crate::models::ApprovalMode {
-        self.sessions.read().await.get(session_id).map(|s| s.approval_mode).unwrap_or_default()
+    pub(crate) async fn session_approval_mode(
+        &self,
+        session_id: &str,
+    ) -> crate::models::ApprovalMode {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|s| s.approval_mode)
+            .unwrap_or_default()
     }
 
     pub(crate) async fn pending_session_approval(
@@ -1533,6 +2230,32 @@ impl AppState {
         &self,
         input: CreateSessionInput,
     ) -> Result<SessionSummary, String> {
+        self.create_session_inner(input, false, None).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn create_user_session(
+        &self,
+        input: CreateSessionInput,
+    ) -> Result<SessionSummary, String> {
+        self.create_user_session_with_runtime(input, None).await
+    }
+
+    pub(crate) async fn create_user_session_with_runtime(
+        &self,
+        input: CreateSessionInput,
+        runtime_plugin_id: Option<&str>,
+    ) -> Result<SessionSummary, String> {
+        self.create_session_inner(input, true, runtime_plugin_id)
+            .await
+    }
+
+    async fn create_session_inner(
+        &self,
+        input: CreateSessionInput,
+        user_named: bool,
+        runtime_plugin_id: Option<&str>,
+    ) -> Result<SessionSummary, String> {
         let canonical_id = input.client_session_id.trim().to_string();
         if canonical_id.is_empty() {
             return Err("client_session_id is required".to_string());
@@ -1541,32 +2264,74 @@ impl AppState {
             return Err("client_session_id is too long".to_string());
         }
         if let Some(existing) = self.find_session(&canonical_id).await {
-            if existing.project_id != input.project_id || existing.agent != input.agent {
+            if existing.project_id != input.project_id
+                || existing.agent != input.agent
+                || self
+                    .session_domain
+                    .runtime_plugin_id(&canonical_id)?
+                    .as_deref()
+                    != runtime_plugin_id
+            {
                 return Err("client_session_id is already used by another session".to_string());
             }
             return Ok(existing);
+        }
+        if let Some(id) = runtime_plugin_id {
+            crate::agent_runtime_plugins::ensure_plugin_for_kind(
+                &self.settings.get().await,
+                id,
+                input.agent,
+            )
+            .map_err(|error| error.to_string())?;
+        } else {
+            crate::agent_runtime_plugins::ensure_enabled(
+                &self.settings.get().await,
+                input.agent,
+                input.provider_id.as_deref(),
+            )?;
         }
         let project = self
             .find_project(&input.project_id)
             .await
             .ok_or_else(|| format!("unknown project: {}", input.project_id))?;
 
+        let explicit_title = input
+            .title
+            .map(|title| title.trim().to_owned())
+            .filter(|title| !title.is_empty());
+        let provider_id = if input.agent == AgentKind::Acp
+            && input.provider_id.as_deref() == Some(AUTO_PROVIDER_ID)
+        {
+            self.agent_runtime_settings()
+                .await
+                .acp_servers
+                .into_iter()
+                .filter(|server| server.enabled)
+                .min_by_key(|server| server.priority)
+                .filter(|server| crate::agent_runtime_plugins::is_plugin_provider(&server.id))
+                .map(|server| server.id)
+                .or(input.provider_id)
+        } else {
+            input.provider_id
+        };
         let session = SessionSummary {
             id: canonical_id,
-            project_id: project.id,
-            title: input
-                .title
+            project_id: project.id.clone(),
+            title: explicit_title
+                .clone()
                 .unwrap_or_else(|| format!("{} 会话", project.name)),
             agent: input.agent,
             brief_reply_mode: input.brief_reply_mode,
-            approval_mode: input.approval_mode.unwrap_or(self.settings.get().await.default_approval_mode),
+            approval_mode: input
+                .approval_mode
+                .unwrap_or(self.settings.get().await.default_approval_mode),
             status: SessionStatus::Idle,
             updated_at: Utc::now(),
             unread_count: 0,
             last_message_preview: Some("新会话已创建".to_string()),
             pending_approval: None,
             runtime_session_ref: None,
-            provider_id: input.provider_id,
+            provider_id,
             reasoning_effort: input.reasoning_effort,
             model: input.model,
             profile_id: None,
@@ -1574,29 +2339,40 @@ impl AppState {
         };
 
         {
+            let mut overrides = self.session_title_overrides.write().await;
             let mut sessions = self.sessions.write().await;
             if let Some(existing) = sessions.get(&session.id) {
-                if existing.project_id != session.project_id || existing.agent != session.agent {
+                if existing.project_id != session.project_id
+                    || existing.agent != session.agent
+                    || self
+                        .session_domain
+                        .runtime_plugin_id(&session.id)?
+                        .as_deref()
+                        != runtime_plugin_id
+                {
                     return Err("client_session_id is already used by another session".to_string());
                 }
                 return Ok(existing.clone());
             }
+            self.session_domain
+                .persist_session_creation(&session, &project, runtime_plugin_id)?;
             sessions.insert(session.id.clone(), session.clone());
+            if user_named && let Some(title) = explicit_title {
+                overrides.insert(session.id.clone(), title);
+            }
         }
-        self.messages
-            .write()
-            .await
-            .insert(session.id.clone(), Vec::new());
         self.runtime.lock().await.insert(
             session.id.clone(),
             SessionRuntimeState {
                 current_turn_id: None,
+                background_processes: Weak::new(),
                 provider_session_ref: None,
                 codex_provider_name: None,
                 codex_model: None,
                 claude_provider_id: None,
                 claude_model: None,
                 pending_approval: None,
+                submitted_approval: None,
                 last_resolved_approval_request_id: None,
                 approval_tx: None,
                 cancel_tx: None,
@@ -1608,14 +2384,84 @@ impl AppState {
                 interruption_reason: None,
             },
         );
+        self.projects
+            .write()
+            .await
+            .entry(project.id.clone())
+            .or_insert(project);
         self.invalidate_list_cache().await;
-        self.refresh_project_summary(&session.project_id).await;
-        self.persist_canonical_session(&session).await?;
-        self.session_domain.ensure_session(&session)?;
-
+        self.schedule_session_metadata_write().await?;
         self.publish_event(SessionEvent::SessionSnapshot(session.clone()));
 
         Ok(session)
+    }
+
+    pub(crate) async fn fork_codex_session(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionSummary, DomainStoreError> {
+        if crate::workspace_agent::session_management::is_deleted(self, session_id).await {
+            return Err(DomainStoreError::NotFound(
+                "Session no longer exists".into(),
+            ));
+        }
+        let mut fork = self
+            .find_session(session_id)
+            .await
+            .ok_or_else(|| DomainStoreError::NotFound("Session not found".into()))?;
+        if fork.agent != AgentKind::Codex {
+            return Err(DomainStoreError::Invalid(
+                "This session does not support Codex forks".into(),
+            ));
+        }
+        let thread_id = self.provider_session_ref(session_id).await.ok_or_else(|| {
+            DomainStoreError::Conflict("The session has no saved Codex thread to fork".into())
+        })?;
+        let cwd = self
+            .project_root_path_for_session(session_id)
+            .await
+            .map_err(DomainStoreError::Storage)?;
+        let provider = self.resolve_provider_config(&fork, &None).await;
+        let runtime = self
+            .native_agent_launch_for_session(AgentKind::Codex, Some(session_id))
+            .await
+            .map_err(|error| DomainStoreError::Conflict(error.to_string()))?;
+        let id = crate::adapter::fork_codex_thread(
+            Path::new(&cwd),
+            &thread_id,
+            fork.profile_id.as_deref(),
+            provider.as_ref(),
+            runtime.as_ref(),
+        )
+        .await
+        .map_err(|error| {
+            DomainStoreError::Conflict(format!("Codex could not fork this session: {error:#}"))
+        })?;
+        fork.id = id.clone();
+        fork.title = format!("{} (Fork)", fork.title);
+        fork.status = SessionStatus::Idle;
+        fork.updated_at = Utc::now();
+        fork.unread_count = 0;
+        fork.pending_approval = None;
+        fork.runtime_session_ref = Some(id.clone());
+        let runtime_plugin_id = self
+            .session_domain
+            .runtime_plugin_id(session_id)
+            .map_err(DomainStoreError::Storage)?;
+        self.session_domain.ensure_forked_session(
+            &fork,
+            crate::session_domain::ForkOrigin {
+                session_id: session_id.to_owned(),
+                turn_id: None,
+                item_sequence: None,
+            },
+            runtime_plugin_id.as_deref(),
+        )?;
+        self.sessions.write().await.insert(id.clone(), fork.clone());
+        self.set_provider_session_ref(&id, Some(id.clone())).await;
+        self.persist_canonical_session(&fork).await?;
+        self.publish_event(SessionEvent::SessionSnapshot(fork.clone()));
+        Ok(fork)
     }
 
     pub async fn trigger_client_message(
@@ -1694,6 +2540,7 @@ impl AppState {
             profile_name: None,
         };
         let message = ChatMessage {
+            assistant_phase: None,
             id: Uuid::new_v4().to_string(),
             session_id: session.id.clone(),
             role: MessageRole::Assistant,
@@ -1712,7 +2559,7 @@ impl AppState {
         self.messages
             .write()
             .await
-            .insert(session.id.clone(), vec![message.clone()]);
+            .insert(session.id.clone(), Arc::new(vec![message.clone()]));
         self.runtime
             .lock()
             .await
@@ -1751,6 +2598,15 @@ impl AppState {
         self.event_tx.subscribe()
     }
 
+    pub(crate) fn close_session_streams(&self) {
+        self.session_stream_shutdown.send_replace(true);
+    }
+
+    pub(crate) async fn session_streams_closing(&self) {
+        let mut shutdown = self.session_stream_shutdown.subscribe();
+        let _ = shutdown.wait_for(|&closing| closing).await;
+    }
+
     pub fn subscribe_with_replay(&self, event_id: Option<u64>) -> EventSubscription {
         let Ok(stream) = self.event_stream.lock() else {
             return EventSubscription {
@@ -1771,29 +2627,139 @@ impl AppState {
         }
     }
 
+    pub(crate) fn domain_event_position(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(AgentKind, i64, crate::session_ag_ui::Cursor)>, String> {
+        self.session_domain.session_event_position(session_id)
+    }
+
+    pub(crate) async fn poll_native_title_catalog(&self) -> Result<(), String> {
+        let Ok(mut previous) = self.native_title_catalog_revision.try_lock() else {
+            return Ok(());
+        };
+        let revision = self.providers.catalog_revisions().await;
+        if previous.as_ref() != Some(&revision) {
+            self.list_domain_session_summaries(None).await?;
+            *previous = Some(revision);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn poll_native_session(
+        &self,
+        session_id: &str,
+        agent: AgentKind,
+    ) -> Result<(), String> {
+        if !matches!(agent, AgentKind::Codex | AgentKind::Pi) {
+            if matches!(
+                agent,
+                AgentKind::ClaudeCode | AgentKind::OpenCode | AgentKind::Acp
+            ) && let Some((session, _)) = self.domain_event_snapshot(session_id, None)?
+            {
+                self.sync_display_session_title(&session).await?;
+            }
+            return Ok(());
+        }
+        let poll = Arc::clone(
+            self.native_history_polls
+                .lock()
+                .await
+                .entry(session_id.to_owned())
+                .or_default(),
+        );
+        // Multiple clients can watch the same transcript.
+        let mut last_revision = poll.lock().await;
+        let revision = match agent {
+            AgentKind::Pi => {
+                crate::session_store::file_fingerprint(&self.pi_session_path(session_id))
+                    .map(NativeArchiveRevision::Pi)
+            }
+            AgentKind::Codex => {
+                let mut revisions = Vec::new();
+                if let Some(provider) = self.provider_for_agent(agent) {
+                    let refs = self.provider_session_ref_chain(session_id).await;
+                    for id in std::iter::once(session_id).chain(refs.iter().map(String::as_str)) {
+                        revisions.push((id.to_owned(), provider.message_revision(id).await));
+                    }
+                }
+                revisions
+                    .iter()
+                    .any(|(_, revision)| revision.is_some())
+                    .then_some(NativeArchiveRevision::Codex(revisions))
+            }
+            _ => return Ok(()),
+        };
+        // A live turn can defer importing completed history. Check again once
+        // the turn ends, even if the provider has already flushed its transcript.
+        let position = revision
+            .map(|archive| {
+                self.session_domain
+                    .active_turn_id(session_id)
+                    .map(|active_turn_id| NativeHistoryPosition {
+                        archive,
+                        active_turn_id,
+                    })
+            })
+            .transpose()?;
+        if position.is_some() && *last_revision == position {
+            if agent == AgentKind::Codex {
+                self.reconcile_unconfirmed_codex_turns(Some(session_id))
+                    .await?;
+                self.refresh_codex_terminal_activity(Some(session_id))
+                    .await?;
+                if let Some((session, _)) = self.domain_event_snapshot(session_id, None)? {
+                    self.sync_display_session_title(&session).await?;
+                }
+            }
+        } else {
+            self.domain_session_state(session_id).await?;
+            *last_revision = position;
+        }
+        Ok(())
+    }
+
     pub async fn domain_session_state(
         &self,
         session_id: &str,
     ) -> Result<Option<SessionState>, String> {
+        self.domain_session_state_page(session_id, None).await
+    }
+
+    pub(crate) async fn domain_session_state_page(
+        &self,
+        session_id: &str,
+        page: Option<(Option<i64>, usize)>,
+    ) -> Result<Option<SessionState>, String> {
+        self.reconcile_unconfirmed_codex_turns(Some(session_id))
+            .await?;
+        self.reconcile_unconfirmed_opencode_turns(Some(session_id))
+            .await?;
+        self.refresh_codex_terminal_activity(Some(session_id))
+            .await?;
         if let Some(state) = self.session_domain.session_state(session_id)?
             && !state.turns.is_empty()
-            && !self
-                .session_domain
-                .needs_legacy_history_reimport(session_id)?
+            && !crate::session_domain_store::legacy_turns_need_reimport(&state.turns)
         {
-            if state.session.active_turn_id.is_none()
-                && (matches!(state.session.agent, AgentKind::Codex | AgentKind::Pi)
+            let is_codex = state.session.agent == AgentKind::Codex;
+            let can_import = state.session.active_turn_id.is_none()
+                && (is_codex
+                    || state.session.agent == AgentKind::Pi
                     || state
                         .turns
                         .iter()
-                        .all(|turn| turn.id.starts_with("imported-turn-")))
+                        .all(|turn| turn.id.starts_with("imported-turn-")));
+            if (can_import || is_codex)
                 && let Some(messages) = self.list_messages(session_id).await
             {
-                self.session_domain
-                    .import_message_history(session_id, &messages)?;
-                if state.session.agent == AgentKind::Codex
-                    && state.session.status == DomainSessionStatus::Idle
-                    && completed_codex_history_is_ready(&state, &messages)
+                if can_import {
+                    self.session_domain
+                        .import_message_history(session_id, &messages)?;
+                }
+                if is_codex
+                    && (messages.iter().any(|message| {
+                        message.assistant_phase == Some(crate::models::AssistantPhase::FinalAnswer)
+                    }) || (can_import && completed_codex_history_is_ready(&state, &messages)))
                 {
                     self.session_domain
                         .refresh_completed_assistant_history(session_id, &messages)?;
@@ -1808,7 +2774,7 @@ impl AppState {
                 .unwrap_or_default();
             self.session_domain
                 .import_diff_history(session_id, &diffs)?;
-            return self.session_domain.session_state(session_id);
+            return self.display_session_history(session_id, page).await;
         }
         let session = if let Some(session) = self.find_session(session_id).await {
             session
@@ -1821,6 +2787,8 @@ impl AppState {
         };
         self.session_domain.ensure_session(&session)?;
         self.session_domain.sync_session_metadata(&session)?;
+        self.refresh_codex_terminal_activity(Some(&session.id))
+            .await?;
         if let Some(messages) = self.list_messages(session_id).await {
             self.session_domain
                 .import_message_history(session_id, &messages)?;
@@ -1834,7 +2802,69 @@ impl AppState {
             .unwrap_or_default();
         self.session_domain
             .import_diff_history(session_id, &diffs)?;
-        self.session_domain.session_state(session_id)
+        self.display_session_history(session_id, page).await
+    }
+
+    async fn display_session_history(
+        &self,
+        session_id: &str,
+        page: Option<(Option<i64>, usize)>,
+    ) -> Result<Option<SessionState>, String> {
+        let Some((state, latest_turn_cancelled)) =
+            self.session_domain.session_state_page(session_id, page)?
+        else {
+            return Ok(None);
+        };
+        if self.sync_display_session_title(&state.session).await? {
+            return Ok(self
+                .session_domain
+                .session_state_page(session_id, page)?
+                .map(|(state, latest_turn_cancelled)| {
+                    project_session_history(state, latest_turn_cancelled)
+                }));
+        }
+        Ok(Some(project_session_history(state, latest_turn_cancelled)))
+    }
+
+    async fn sync_display_session_title(
+        &self,
+        session: &crate::session_domain::DomainSession,
+    ) -> Result<bool, String> {
+        let cache = self.ensure_list_cache().await;
+        let fallback = cache
+            .sessions_by_id
+            .get(&session.id)
+            .map_or(session.title.as_str(), |row| row.title.as_str());
+        let title = self
+            .display_session_title(
+                &session.id,
+                &session.project_id,
+                session.agent,
+                fallback,
+                cache.native_titles.get(&session.id).map(String::as_str),
+            )
+            .await;
+        let overrides = self.session_title_overrides.read().await;
+        let title = overrides.get(&session.id).unwrap_or(&title);
+        if *title == session.title {
+            return Ok(false);
+        }
+        self.session_domain
+            .update_generated_title(&session.id, &session.title, title)?;
+        Ok(true)
+    }
+
+    async fn resolve_session_summary_title(&self, session: &mut SessionSummary) {
+        if let Some(title) = self.persisted_session_title(&session.id).await {
+            session.title = title;
+            return;
+        }
+        let cache = self.ensure_list_cache().await;
+        if let Some(catalog) = cache.sessions_by_id.get(&session.id) {
+            session.title.clone_from(&catalog.title);
+        }
+        self.overlay_session_title(session, &cache.native_titles)
+            .await;
     }
 
     pub async fn list_domain_session_summaries(
@@ -1843,9 +2873,17 @@ impl AppState {
     ) -> Result<Vec<SessionSummary>, String> {
         // Provider revisions invalidate the catalog when a CLI adds a session.
         // Unchanged snapshots can share the aggregate across client polls.
-        let legacy_sessions = self.list_sessions().await;
-        self.session_domain
-            .sync_session_summaries(&legacy_sessions)?;
+        let mut legacy_sessions = self.list_sessions().await;
+        {
+            let overrides = self.session_title_overrides.read().await;
+            for session in &mut legacy_sessions {
+                if let Some(title) = overrides.get(&session.id) {
+                    session.title.clone_from(title);
+                }
+            }
+            self.session_domain
+                .sync_session_summaries(&legacy_sessions)?;
+        }
         let domain_sessions = self.session_domain.list_sessions(project_id)?;
         let legacy = legacy_sessions
             .into_iter()
@@ -1862,12 +2900,24 @@ impl AppState {
                 Some(SessionSummary {
                     id: domain.id,
                     project_id: domain.project_id,
-                    title: domain.title,
+                    title: if domain.agent == AgentKind::ClaudeCode
+                        && domain.title.contains("<paste")
+                    {
+                        base.title.clone()
+                    } else {
+                        domain.title
+                    },
                     agent: domain.agent,
                     brief_reply_mode: domain.config.brief_reply_mode,
                     approval_mode: domain.config.approval_mode,
                     status: match domain.status {
+                        DomainSessionStatus::Idle
+                            if matches!(base.status, SessionStatus::Interrupted) =>
+                        {
+                            SessionStatus::Interrupted
+                        }
                         DomainSessionStatus::Idle => SessionStatus::Idle,
+                        DomainSessionStatus::Interrupted => SessionStatus::Interrupted,
                         DomainSessionStatus::Running => SessionStatus::Running,
                         DomainSessionStatus::AwaitingApproval => SessionStatus::AwaitingApproval,
                         DomainSessionStatus::Failed => SessionStatus::Failed,
@@ -1897,19 +2947,320 @@ impl AppState {
         session_id: &str,
         command: &CreateTurnCommand,
     ) -> Result<CreateTurnResult, DomainStoreError> {
+        self.create_domain_turn_inner(session_id, command, None, None)
+            .await?
+            .into_turn()
+            .map_err(DomainStoreError::Conflict)
+    }
+
+    pub(crate) async fn accept_domain_turn(
+        &self,
+        session_id: &str,
+        command: &CreateTurnCommand,
+        approval_language: Option<String>,
+        claims: Option<&crate::session_uploads::UploadClaims<'_>>,
+    ) -> Result<CreateTurnResult, DomainStoreError> {
+        self.create_domain_turn_inner(session_id, command, Some(approval_language), claims)
+            .await?
+            .into_turn()
+            .map_err(DomainStoreError::Conflict)
+    }
+
+    pub(crate) async fn accept_start_command(
+        &self,
+        session_id: &str,
+        command: &CreateTurnCommand,
+        approval_language: Option<String>,
+        claims: &crate::session_uploads::UploadClaims<'_>,
+    ) -> Result<StartTurnResult, DomainStoreError> {
+        self.create_domain_turn_inner(session_id, command, Some(approval_language), Some(claims))
+            .await
+    }
+
+    pub(crate) fn session_upload_root(&self) -> &Path {
+        self.session_domain.upload_root()
+    }
+
+    pub(crate) fn register_session_upload(
+        &self,
+        upload: &crate::session_uploads::StagedUpload<'_>,
+    ) -> Result<(), String> {
+        self.session_domain.register_upload(upload)
+    }
+
+    pub(crate) fn session_upload(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::session_uploads::UploadRecord>, String> {
+        self.session_domain.session_upload(id)
+    }
+
+    pub(crate) fn domain_command_result(
+        &self,
+        session_id: &str,
+        command_id: &str,
+    ) -> Result<Option<serde_json::Value>, String> {
+        self.session_domain
+            .session_command_result(session_id, command_id)
+    }
+
+    pub(crate) async fn enqueue_domain_turn(
+        &self,
+        session_id: &str,
+        command: &CreateTurnCommand,
+        approval_language: Option<String>,
+        claims: Option<&crate::session_uploads::UploadClaims<'_>>,
+    ) -> Result<crate::session_domain::QueueCommandResult, DomainStoreError> {
+        if crate::workspace_agent::session_management::is_deleted(self, session_id).await {
+            return Err(DomainStoreError::NotFound(
+                "Session no longer exists".into(),
+            ));
+        }
         self.domain_session_state(session_id)
             .await
             .map_err(DomainStoreError::Storage)?
-            .ok_or_else(|| DomainStoreError::NotFound("session not found".to_string()))?;
-        self.session_domain.create_turn(session_id, command)
+            .ok_or_else(|| DomainStoreError::NotFound("session not found".into()))?;
+        self.session_domain
+            .queue_turn_with_uploads(session_id, command, approval_language, claims)
     }
 
+    pub(crate) async fn retry_domain_reply(
+        self: &Arc<Self>,
+        session_id: &str,
+        command_id: &str,
+        failed_turn_id: &str,
+        approval_language: Option<String>,
+    ) -> Result<CreateTurnResult, DomainStoreError> {
+        let result = self.session_domain.retry_failed_turn(
+            session_id,
+            command_id,
+            failed_turn_id,
+            approval_language,
+        )?;
+        if result.created {
+            self.dispatch_accepted_turn(Some(&result.turn.id)).await;
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn withdraw_domain_queue_item(
+        &self,
+        session_id: &str,
+        command_id: &str,
+        queue_id: &str,
+    ) -> Result<crate::session_domain::QueueCommandResult, DomainStoreError> {
+        self.session_domain
+            .withdraw_queued_turn(session_id, command_id, queue_id)
+    }
+
+    pub(crate) fn start_turn_dispatch(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut upload_gc = tokio::time::interval(Duration::from_secs(60 * 60));
+            let mut reconcile = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = upload_gc.tick() => {
+                        let state = Arc::clone(&state);
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(error) = state.session_domain.expire_uploads() {
+                                eprintln!("Unable to expire staged attachments: {error}");
+                            }
+                        });
+                        continue;
+                    }
+                    _ = reconcile.tick() => {
+                        let state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            if let Err(error) = state.reconcile_unconfirmed_codex_turns(None).await {
+                                eprintln!("Unable to reconcile Codex execution history: {error}");
+                            }
+                            if let Err(error) = state.reconcile_unconfirmed_opencode_turns(None).await {
+                                eprintln!("Unable to reconcile OpenCode execution history: {error}");
+                            }
+                        });
+                        continue;
+                    }
+                }
+                if let Err(error) = state.refresh_codex_terminal_activity(None).await {
+                    eprintln!(
+                        "Unable to verify terminal activity before promoting queued work: {error}"
+                    );
+                    continue;
+                }
+                loop {
+                    match state.session_domain.promote_next_queued_turn() {
+                        Ok(true) => continue,
+                        Ok(false) => break,
+                        Err(_) => {
+                            eprintln!("Unable to move persisted queued work to dispatch");
+                            break;
+                        }
+                    }
+                }
+                while state.dispatch_accepted_turn(None).await {}
+            }
+        })
+    }
+
+    pub(crate) async fn dispatch_accepted_turn(self: &Arc<Self>, turn_id: Option<&str>) -> bool {
+        let claimed = {
+            let runtime = self.runtime.lock().await;
+            let running = runtime
+                .iter()
+                .filter(|(_, entry)| entry.turn_in_flight)
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>();
+            self.session_domain
+                .claim_ready_turn_dispatch(turn_id, &running)
+        };
+        let (session_id, job) = match claimed {
+            Ok(Some(job)) => job,
+            Ok(None) => return false,
+            Err(error) => {
+                eprintln!("Unable to claim a persisted session task: {error}");
+                return false;
+            }
+        };
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let command = job.command;
+            let turn = match state.session_domain.session_state(&session_id) {
+                Ok(Some(snapshot)) => match snapshot
+                    .turns
+                    .into_iter()
+                    .find(|turn| turn.id == command.turn_id && !turn.status.is_terminal())
+                {
+                    Some(turn) => turn,
+                    None => return,
+                },
+                Ok(None) => return,
+                Err(error) => {
+                    state
+                        .fail_domain_turn(&session_id, &command.turn_id, error)
+                        .await;
+                    return;
+                }
+            };
+            let message = match crate::session_uploads::provider_message(
+                state.session_upload_root(),
+                &turn.user_message,
+            ) {
+                Ok(message) => message,
+                Err(error) => {
+                    state
+                        .fail_domain_turn(&session_id, &command.turn_id, error)
+                        .await;
+                    return;
+                }
+            };
+            let input = SendMessageInput {
+                content: message.provider_content(),
+                input_mode: command.input_mode,
+                system_prompt: command.system_prompt,
+                client_message_id: Some(command.user_message_id),
+                provider_id: command.provider_id,
+                reasoning_effort: command.reasoning_effort,
+                model: command.model,
+            };
+            if let Err(error) = state
+                .send_domain_message_with_approval_language(
+                    &session_id,
+                    &command.turn_id,
+                    input,
+                    job.approval_language,
+                )
+                .await
+            {
+                state
+                    .fail_domain_turn(&session_id, &command.turn_id, error)
+                    .await;
+            }
+        });
+        true
+    }
+
+    async fn create_domain_turn_inner(
+        &self,
+        session_id: &str,
+        command: &CreateTurnCommand,
+        dispatch: Option<Option<String>>,
+        claims: Option<&crate::session_uploads::UploadClaims<'_>>,
+    ) -> Result<StartTurnResult, DomainStoreError> {
+        if crate::workspace_agent::session_management::is_deleted(self, session_id).await {
+            return Err(DomainStoreError::NotFound(
+                "Session no longer exists".into(),
+            ));
+        }
+        let snapshot = self
+            .domain_session_state(session_id)
+            .await
+            .map_err(DomainStoreError::Storage)?
+            .ok_or_else(|| DomainStoreError::NotFound("session not found".to_string()))?;
+        let result = if let Some(language) = dispatch {
+            self.session_domain
+                .create_dispatchable_turn_with_uploads(session_id, command, language, claims)?
+        } else {
+            StartTurnResult::Turn(self.session_domain.create_turn(session_id, command)?)
+        };
+        let created = matches!(&result, StartTurnResult::Turn(turn) if turn.created);
+        if created {
+            let session = &snapshot.session;
+            let title = self
+                .display_session_title(
+                    &session.id,
+                    &session.project_id,
+                    session.agent,
+                    &session.title,
+                    None,
+                )
+                .await;
+            if let Err(error) =
+                self.session_domain
+                    .update_generated_title(session_id, &session.title, &title)
+            {
+                eprintln!("failed to update generated session title for {session_id}: {error}");
+            }
+        }
+        if created && crate::models::is_workspace_requirement_session_id(session_id) {
+            self.invalidate_list_cache().await;
+            self.refresh_project_summary(&snapshot.session.project_id)
+                .await;
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
     pub async fn steer_domain_turn(
         &self,
         session_id: &str,
         turn_id: &str,
         command: &SteerTurnCommand,
     ) -> Result<Option<SteerTurnResult>, DomainStoreError> {
+        self.steer_domain_turn_with_uploads(session_id, turn_id, command, None)
+            .await
+    }
+
+    pub(crate) async fn steer_domain_turn_with_uploads(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        command: &SteerTurnCommand,
+        claims: Option<&crate::session_uploads::UploadClaims<'_>>,
+    ) -> Result<Option<SteerTurnResult>, DomainStoreError> {
+        if crate::workspace_agent::session_management::is_deleted(self, session_id).await {
+            return Err(DomainStoreError::NotFound(
+                "Session no longer exists".into(),
+            ));
+        }
+        if let Some(receipt) = self
+            .session_domain
+            .existing_steered_input(session_id, turn_id, command)?
+        {
+            return Ok(Some(receipt));
+        }
         let snapshot = self
             .session_domain
             .session_state(session_id)?
@@ -1929,8 +3280,21 @@ impl AppState {
         };
         let result = self
             .session_domain
-            .enqueue_turn_input(session_id, turn_id, command)?;
-        if result.created && sender.send(result.message.clone()).is_err() {
+            .enqueue_turn_input_with_uploads(session_id, turn_id, command, claims)?;
+        if result.created
+            && crate::session_uploads::provider_message(self.session_upload_root(), &result.message)
+                .map_or(true, |mut message| {
+                    if let Some(prompt) = &command.system_prompt {
+                        let prefix = format!("{prompt}\n\n");
+                        if let Some(parts) = &mut message.body_parts {
+                            parts.insert(0, crate::session_domain::BodyPart::Text { text: prefix });
+                        } else {
+                            message.content.insert_str(0, &prefix);
+                        }
+                    }
+                    sender.send(message).is_err()
+                })
+        {
             let _ = self.session_domain.project_agent_event(
                 session_id,
                 turn_id,
@@ -1972,6 +3336,7 @@ impl AppState {
         message_id: &str,
         reply_id: &str,
     ) -> Option<ChatMessage> {
+        self.flush_stream_snapshot(session_id);
         let snapshot = self.session_domain.session_state(session_id).ok()??;
         let turn_id = snapshot.session.active_turn_id.as_deref()?;
         let message = snapshot
@@ -2017,6 +3382,7 @@ impl AppState {
         )
         .ok()?;
         let user = ChatMessage {
+            assistant_phase: None,
             id: message.id.clone(),
             session_id: session_id.to_string(),
             role: MessageRole::User,
@@ -2026,6 +3392,7 @@ impl AppState {
         self.push_message(user.clone()).await;
         self.publish_event(SessionEvent::MessageCreated(user));
         let reply = ChatMessage {
+            assistant_phase: None,
             id: Uuid::new_v4().to_string(),
             session_id: session_id.to_string(),
             role: MessageRole::Assistant,
@@ -2053,8 +3420,40 @@ impl AppState {
         self.session_domain.events_after(session_id, after, limit)
     }
 
+    pub(crate) fn ag_ui_frames_after(
+        &self,
+        session_id: &str,
+        cursor: &crate::session_ag_ui::Cursor,
+    ) -> Result<Vec<crate::session_ag_ui::Frame>, crate::session_ag_ui::ReplayError> {
+        self.session_domain.ag_ui_frames_after(session_id, cursor)
+    }
+
+    pub(crate) fn accepts_session_command_epoch(
+        &self,
+        session_id: &str,
+        command_id: &str,
+        epoch: &str,
+    ) -> Result<bool, String> {
+        self.session_domain
+            .accepts_command_epoch(session_id, command_id, epoch)
+    }
+
     pub fn subscribe_domain_events(&self) -> broadcast::Receiver<SessionDomainEvent> {
         self.session_domain.subscribe()
+    }
+
+    pub(crate) fn latest_completed_analysis_turn(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, String> {
+        self.session_domain
+            .latest_completed_analysis_turn(session_id)
+    }
+
+    pub(crate) fn analysis_turn_active(&self, session_id: &str) -> Result<bool, String> {
+        self.session_domain
+            .active_turn_id(session_id)
+            .map(|id| id.is_some())
     }
 
     pub fn domain_event_snapshot(
@@ -2084,22 +3483,108 @@ impl AppState {
             .project_agent_event(session_id, &turn_id, event)
     }
 
+    pub(crate) fn observe_codex_native_start(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        native_turn_id: &str,
+        recoverable: bool,
+    ) {
+        let Ok(turn_id) = DOMAIN_TURN_ID.try_with(Clone::clone) else {
+            return;
+        };
+        if recoverable
+            && let Err(error) = self.session_domain.bind_native_turn(
+                session_id,
+                &turn_id,
+                thread_id,
+                native_turn_id,
+            )
+        {
+            eprintln!("Unable to record Codex execution ID for {session_id}: {error}");
+            return;
+        }
+        let awaiting_start = self
+            .session_domain
+            .event_snapshot(session_id, Some(&turn_id))
+            .ok()
+            .flatten()
+            .and_then(|(_, turn)| turn)
+            .is_some_and(|turn| turn.status == TurnStatus::Accepted);
+        if awaiting_start {
+            self.project_agent_event(
+                session_id,
+                AgentProjection::TurnStatus {
+                    status: TurnStatus::Running,
+                    error: None,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn record_codex_handoff(
+        &self,
+        thread_id: &str,
+        client_message_id: Option<&str>,
+    ) -> Result<(), String> {
+        let Ok(turn_id) = DOMAIN_TURN_ID.try_with(Clone::clone) else {
+            return Ok(());
+        };
+        self.session_domain
+            .record_codex_handoff(&turn_id, thread_id, client_message_id)
+    }
+
+    pub(crate) fn record_opencode_handoff(
+        &self,
+        session_id: &str,
+        native_session_id: &str,
+        input_id: &str,
+        reply_id: &str,
+        database_path: &Path,
+    ) -> Result<(), String> {
+        let Ok(turn_id) = DOMAIN_TURN_ID.try_with(Clone::clone) else {
+            return Ok(());
+        };
+        self.session_domain.record_opencode_handoff(
+            session_id,
+            &turn_id,
+            native_session_id,
+            input_id,
+            reply_id,
+            database_path,
+        )
+    }
+
+    pub(crate) fn codex_handoff_may_have_run(&self) -> bool {
+        DOMAIN_TURN_ID
+            .try_with(|turn_id| self.session_domain.has_codex_handoff(turn_id))
+            .is_ok_and(|record| record.unwrap_or(true))
+    }
+
+    pub(crate) fn defer_codex_dispatch(&self, session_id: &str) -> Result<bool, String> {
+        let Ok(turn_id) = DOMAIN_TURN_ID.try_with(Clone::clone) else {
+            return Ok(false);
+        };
+        self.session_domain
+            .defer_codex_dispatch(session_id, &turn_id)
+    }
+
     fn project_agent_event(&self, session_id: &str, event: AgentProjection) {
+        self.flush_stream_snapshot(session_id);
         if let Err(error) = self.try_project_agent_event(session_id, event) {
             debug_log!("[domain] failed to project event for session={session_id}: {error}");
         }
     }
 
-    fn bound_domain_turn_is_active(&self, session_id: &str) -> bool {
+    pub(crate) fn bound_domain_turn_is_active(&self, session_id: &str) -> bool {
         let Ok(expected_turn_id) = DOMAIN_TURN_ID.try_with(Clone::clone) else {
             return true;
         };
         let active_turn_id = self
             .session_domain
-            .session_state(session_id)
+            .active_turn_id(session_id)
             .ok()
-            .flatten()
-            .and_then(|state| state.session.active_turn_id);
+            .flatten();
         let is_active = active_turn_id.as_deref() == Some(expected_turn_id.as_str());
         if !is_active {
             debug_log!(
@@ -2110,12 +3595,12 @@ impl AppState {
     }
 
     fn project_active_turn_event(&self, session_id: &str, event: AgentProjection) {
+        self.flush_stream_snapshot(session_id);
         let turn_id = self
             .session_domain
-            .session_state(session_id)
+            .active_turn_id(session_id)
             .ok()
-            .flatten()
-            .and_then(|state| state.session.active_turn_id);
+            .flatten();
         let Some(turn_id) = turn_id else {
             return;
         };
@@ -2130,6 +3615,11 @@ impl AppState {
     }
 
     pub fn publish_event(&self, event: SessionEvent) {
+        if let SessionEvent::SessionSnapshot(session) = &event {
+            if !self.accepted_requirement_session(&session.id) {
+                return;
+            }
+        }
         const EVENT_LOG_CAPACITY: usize = 512;
         let Ok(mut stream) = self.event_stream.lock() else {
             return;
@@ -2144,6 +3634,204 @@ impl AppState {
             stream.log.pop_front();
         }
         let _ = self.event_tx.send(sequenced);
+    }
+
+    /// Starts the trailing-edge flusher for coalesced assistant text snapshots.
+    ///
+    /// Production starts this once per bridge; without it text still lands on
+    /// structural boundaries and turn completion, only the timed flush is off.
+    pub(crate) fn start_stream_snapshot_flusher(self: &Arc<Self>) {
+        if self
+            .stream_snapshots
+            .worker_started
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                let Some(deadline) = state.next_stream_snapshot_deadline() else {
+                    state.stream_snapshots.notify.notified().await;
+                    continue;
+                };
+                let notified = state.stream_snapshots.notify.notified();
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => {}
+                    _ = notified => {}
+                }
+                state.flush_due_stream_snapshots();
+            }
+        });
+    }
+
+    fn next_stream_snapshot_deadline(&self) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        let Ok(mut slots) = self.stream_snapshots.slots.lock() else {
+            return None;
+        };
+        slots.retain(|_, slot| {
+            slot.pending.is_some()
+                || now.duration_since(slot.last_touch) < Self::STREAM_SNAPSHOT_IDLE_EVICTION
+        });
+        slots
+            .values()
+            .filter(|slot| slot.pending.is_some())
+            .map(|slot| slot.next_flush)
+            .min()
+    }
+
+    fn flush_due_stream_snapshots(&self) {
+        let now = tokio::time::Instant::now();
+        let due: Vec<String> = {
+            let Ok(slots) = self.stream_snapshots.slots.lock() else {
+                return;
+            };
+            slots
+                .iter()
+                .filter(|(_, slot)| slot.pending.is_some() && slot.next_flush <= now)
+                .map(|(session_id, _)| session_id.clone())
+                .collect()
+        };
+        for session_id in due {
+            self.flush_stream_snapshot(&session_id);
+        }
+    }
+
+    /// Emits the newest queued text for a session, if it has not already been
+    /// emitted. Called by the timed flusher and by every structural projection
+    /// so ordering stays `text -> activity/approval/diff/terminal`.
+    pub(crate) fn flush_stream_snapshot(&self, session_id: &str) {
+        let pending = {
+            let Ok(mut slots) = self.stream_snapshots.slots.lock() else {
+                return;
+            };
+            let Some(slot) = slots.get_mut(session_id) else {
+                return;
+            };
+            slot.last_touch = tokio::time::Instant::now();
+            let Some(text) = slot.pending.take() else {
+                return;
+            };
+            slot.next_flush = tokio::time::Instant::now() + Self::STREAM_SNAPSHOT_INTERVAL;
+            if text == slot.last_emitted {
+                return;
+            }
+            slot.last_emitted = text.clone();
+            (slot.message_id.clone(), slot.turn_id.clone(), text)
+        };
+        self.emit_stream_snapshot_now(session_id, pending.0, pending.1, pending.2);
+    }
+
+    fn emit_stream_snapshot_now(
+        &self,
+        session_id: &str,
+        message_id: String,
+        turn_id: Option<String>,
+        content: String,
+    ) {
+        if let Some(turn_id) = turn_id.as_deref()
+            && self
+                .session_domain
+                .active_turn_id(session_id)
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(turn_id)
+        {
+            return;
+        }
+        self.publish_event(SessionEvent::MessageSnapshot(MessageSnapshotEvent {
+            session_id: session_id.to_string(),
+            message_id: message_id.clone(),
+            content: content.clone(),
+        }));
+        if let Some(turn_id) = turn_id.as_deref()
+            && let Err(error) = self.session_domain.project_agent_event(
+                session_id,
+                turn_id,
+                AgentProjection::AssistantMessage {
+                    message_id,
+                    purpose: MessagePurpose::Final,
+                    state: EntityState::Running,
+                    content,
+                },
+            )
+        {
+            debug_log!(
+                "[domain] failed to project streamed snapshot for session={session_id}: {error}"
+            );
+        }
+    }
+
+    fn enqueue_stream_snapshot(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        content: &str,
+        turn_id: Option<String>,
+    ) {
+        let now = tokio::time::Instant::now();
+        let mut superseded = None;
+        let flush_now;
+        let mut deferred = false;
+        {
+            let Ok(mut slots) = self.stream_snapshots.slots.lock() else {
+                return;
+            };
+            match slots.get_mut(session_id) {
+                Some(slot) if slot.message_id == message_id => {
+                    if slot.pending.is_none() && slot.last_emitted == content {
+                        return;
+                    }
+                    slot.pending = Some(content.to_string());
+                    slot.turn_id = turn_id.or_else(|| slot.turn_id.clone());
+                    slot.last_touch = now;
+                    flush_now = slot.next_flush <= now;
+                    deferred = !flush_now;
+                }
+                Some(slot) => {
+                    if let Some(text) = slot.pending.take()
+                        && text != slot.last_emitted
+                    {
+                        slot.last_emitted = text.clone();
+                        superseded = Some((slot.message_id.clone(), slot.turn_id.clone(), text));
+                    }
+                    slot.message_id = message_id.to_string();
+                    slot.turn_id = turn_id;
+                    slot.pending = Some(content.to_string());
+                    slot.last_emitted.clear();
+                    slot.next_flush = now;
+                    slot.last_touch = now;
+                    flush_now = true;
+                }
+                None => {
+                    slots.insert(
+                        session_id.to_string(),
+                        StreamSnapshotSlot {
+                            message_id: message_id.to_string(),
+                            turn_id,
+                            pending: Some(content.to_string()),
+                            last_emitted: String::new(),
+                            next_flush: now,
+                            last_touch: now,
+                        },
+                    );
+                    flush_now = true;
+                }
+            }
+        }
+        if let Some((message_id, turn_id, text)) = superseded {
+            self.emit_stream_snapshot_now(session_id, message_id, turn_id, text);
+        }
+        if flush_now {
+            self.flush_stream_snapshot(session_id);
+        } else if deferred {
+            self.stream_snapshots.notify.notify_one();
+        }
     }
 
     #[cfg(test)]
@@ -2164,7 +3852,7 @@ impl AppState {
         session: &SessionSummary,
         message_provider_id: &Option<String>,
     ) -> Option<ResolvedProviderConfig> {
-        let settings = self.bridge_settings().await;
+        let settings = self.agent_runtime_settings().await;
         let agent = session.agent;
         let requested_provider_id = message_provider_id
             .clone()
@@ -2271,7 +3959,11 @@ impl AppState {
                     if let Some(config) = settings
                         .acp_servers
                         .iter()
-                        .find(|server| server.id == provider_id)
+                        .find(|server| {
+                            server.id == provider_id
+                                && (!crate::agent_runtime_plugins::is_plugin_provider(&server.id)
+                                    || server.enabled)
+                        })
                         .map(|server| {
                             let mut config = ResolvedProviderConfig {
                                 base_url: server.endpoint.clone().unwrap_or_default(),
@@ -2485,27 +4177,49 @@ impl AppState {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
-        if let Some(client_message_id) = &client_message_id {
-            if let Some(result) = self
-                .client_message_results
+        let cached = if let Some(client_message_id) = &client_message_id {
+            self.client_message_results
                 .read()
                 .await
                 .get(&(session_id.to_string(), client_message_id.clone()))
                 .cloned()
-            {
-                return Ok(result);
-            }
+        } else {
+            None
+        };
+        if let Some(result) = &cached
+            && !domain_turn_id
+                .as_deref()
+                .map(|turn_id| self.session_domain.can_resume_pre_handoff_dispatch(turn_id))
+                .transpose()?
+                .unwrap_or(false)
+        {
+            return Ok(result.clone());
         }
         let mut already_processing = false;
         self.update_runtime_state(session_id, |entry| {
+            if let Some(expected) = &domain_turn_id
+                && self
+                    .session_domain
+                    .active_turn_id(session_id)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    != Some(expected)
+            {
+                already_processing = true;
+                return;
+            }
             if entry.turn_in_flight {
                 already_processing = true;
                 return;
             }
             entry.turn_in_flight = true;
+            entry.background_processes = Weak::new();
             entry.interrupted = false;
             entry.interruption_reason = None;
             entry.current_turn_id = domain_turn_id.clone();
+            entry.submitted_approval = None;
+            entry.last_resolved_approval_request_id = None;
         })
         .await;
         if already_processing {
@@ -2538,13 +4252,54 @@ impl AppState {
                 return Err(error);
             }
         };
+        if session_snapshot.agent == AgentKind::Acp
+            && let Some(bound) = session_snapshot
+                .provider_id
+                .as_deref()
+                .filter(|id| crate::agent_runtime_plugins::is_plugin_provider(id))
+            && input.provider_id.as_deref().is_some_and(|id| id != bound)
+        {
+            self.finish_turn(session_id).await;
+            return Err("This session is bound to an Agent runtime plugin".into());
+        }
+        let bound_runtime_plugin = self.session_runtime_plugin_id(session_id)?;
+        let runtime_available = if let Some(id) = bound_runtime_plugin.as_deref() {
+            crate::agent_runtime_plugins::ensure_plugin_for_kind(
+                &self.settings.get().await,
+                id,
+                session_snapshot.agent,
+            )
+            .map_err(|error| error.to_string())
+        } else if matches!(
+            session_snapshot.agent,
+            AgentKind::Codex | AgentKind::ClaudeCode
+        ) {
+            self.native_agent_launch_for_session(session_snapshot.agent, Some(session_id))
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        } else {
+            crate::agent_runtime_plugins::ensure_enabled(
+                &self.settings.get().await,
+                session_snapshot.agent,
+                input
+                    .provider_id
+                    .as_deref()
+                    .or(session_snapshot.provider_id.as_deref()),
+            )
+        };
+        if let Err(error) = runtime_available {
+            self.finish_turn(session_id).await;
+            return Err(error);
+        }
         if let Err(error) = self.clear_session_unread(session_id).await {
             self.finish_turn(session_id).await;
             return Err(error);
         }
 
-        if matches!(session_snapshot.agent, AgentKind::Custom) {
+        if matches!(session_snapshot.agent, AgentKind::Custom) && bound_runtime_plugin.is_none() {
             let user_message = ChatMessage {
+                assistant_phase: None,
                 id: if domain_turn_id.is_some() {
                     client_message_id
                         .clone()
@@ -2590,6 +4345,7 @@ impl AppState {
         }
 
         let user_message = ChatMessage {
+            assistant_phase: None,
             id: if domain_turn_id.is_some() {
                 client_message_id
                     .clone()
@@ -2632,6 +4388,7 @@ impl AppState {
             input.reasoning_effort.or(session_snapshot.reasoning_effort),
         );
         let pending_reply = ChatMessage {
+            assistant_phase: None,
             id: Uuid::new_v4().to_string(),
             session_id: session_id.to_string(),
             role: MessageRole::Assistant,
@@ -2639,16 +4396,23 @@ impl AppState {
             created_at: Utc::now(),
         };
 
-        self.ensure_inbox_seeded(session_id, session_snapshot.agent)
-            .await;
-        self.push_message(user_message.clone()).await;
-        self.push_message(pending_reply.clone()).await;
-        if let Some(client_message_id) = client_message_id {
-            self.client_message_results.write().await.insert(
-                (session_id.to_string(), client_message_id),
-                (user_message.clone(), pending_reply.clone()),
-            );
-        }
+        let (user_message, pending_reply) = if let Some(pair) = cached {
+            pair
+        } else {
+            self.ensure_inbox_seeded(session_id, session_snapshot.agent)
+                .await;
+            self.push_message(user_message.clone()).await;
+            self.push_message(pending_reply.clone()).await;
+            if let Some(client_message_id) = client_message_id {
+                self.client_message_results.write().await.insert(
+                    (session_id.to_string(), client_message_id),
+                    (user_message.clone(), pending_reply.clone()),
+                );
+            }
+            self.publish_event(SessionEvent::MessageCreated(user_message.clone()));
+            self.publish_event(SessionEvent::MessageCreated(pending_reply.clone()));
+            (user_message, pending_reply)
+        };
         self.patch_session(
             session_id,
             SessionStatus::Running,
@@ -2656,20 +4420,20 @@ impl AppState {
         )
         .await;
         self.clear_pending_approval(session_id).await;
-        self.publish_event(SessionEvent::MessageCreated(user_message.clone()));
-        self.publish_event(SessionEvent::MessageCreated(pending_reply.clone()));
         self.publish_event(SessionEvent::SessionStatus(SessionStatusEvent {
             session_id: session_id.to_string(),
             status: SessionStatus::Running,
             error_message: None,
         }));
-        self.project_agent_event(
-            session_id,
-            AgentProjection::TurnStatus {
-                status: TurnStatus::Running,
-                error: None,
-            },
-        );
+        if session_snapshot.agent != AgentKind::Codex {
+            self.project_agent_event(
+                session_id,
+                AgentProjection::TurnStatus {
+                    status: TurnStatus::Running,
+                    error: None,
+                },
+            );
+        }
         // Resolve provider configuration
         let provider_config = self
             .resolve_provider_config(&session_snapshot, &input.provider_id)
@@ -2706,15 +4470,22 @@ impl AppState {
         let worker_approval_language = approval_language.clone();
         let worker = tokio::spawn(async move {
             let run = async {
-                provider
-                    .run_session(
-                        worker_state.clone(),
-                        session_snapshot,
-                        user_message_for_task,
-                        system_prompt,
-                        pending_reply_for_task,
-                        provider_config,
-                        reasoning_effort,
+                let resources = worker_state
+                    .agent_resources
+                    .for_session(&session_snapshot)
+                    .await?;
+                crate::agent_resources::TURN_POLICY
+                    .scope(
+                        resources,
+                        provider.run_session(
+                            worker_state.clone(),
+                            session_snapshot,
+                            user_message_for_task,
+                            system_prompt,
+                            pending_reply_for_task,
+                            provider_config,
+                            reasoning_effort,
+                        ),
                     )
                     .await
             };
@@ -2736,6 +4507,14 @@ impl AppState {
             let cleanup = async {
                 match worker.await {
                     Ok(Ok(())) => {}
+                    Ok(Err(error))
+                        if error.is::<crate::adapter::NativeOutcomeCommitError>()
+                            && DOMAIN_TURN_ID.try_with(|_| ()).is_ok() =>
+                    {
+                        eprintln!(
+                            "[session] could not commit native outcome for {session_id_for_task}: {error}"
+                        );
+                    }
                     Ok(Err(error)) => {
                         let message = format!("{error:#}");
                         eprintln!(
@@ -2800,8 +4579,102 @@ impl AppState {
             .await
     }
 
+    #[cfg(test)]
     pub async fn cancel_turn(&self, session_id: &str) -> Result<bool, String> {
         self.cancel_turn_if_current(session_id, None).await
+    }
+
+    pub(crate) async fn request_domain_cancel(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        command_id: &str,
+    ) -> Result<crate::session_domain::CancelTurnResult, DomainStoreError> {
+        if crate::workspace_agent::session_management::is_deleted(self, session_id).await {
+            return Err(DomainStoreError::NotFound(
+                "Session no longer exists".into(),
+            ));
+        }
+        let mut runtime = self.runtime.lock().await;
+        let has_current_sender = runtime.get(session_id).is_some_and(|entry| {
+            entry.current_turn_id.as_deref() == Some(turn_id)
+                && entry
+                    .cancel_tx
+                    .as_ref()
+                    .is_some_and(|sender| !sender.is_closed())
+        });
+        if !has_current_sender
+            && self
+                .session_domain
+                .active_turn_id(session_id)
+                .map_err(DomainStoreError::Storage)?
+                .as_deref()
+                == Some(turn_id)
+        {
+            drop(runtime);
+            self.reconcile_unconfirmed_codex_turns(Some(session_id))
+                .await
+                .map_err(DomainStoreError::Storage)?;
+            runtime = self.runtime.lock().await;
+        }
+        let sender = runtime
+            .get(session_id)
+            .filter(|entry| entry.current_turn_id.as_deref() == Some(turn_id))
+            .and_then(|entry| entry.cancel_tx.as_ref());
+        let (mut receipt, should_dispatch, finalize_pre_handoff) = self
+            .session_domain
+            .accept_cancel(session_id, turn_id, command_id, sender.is_some())?;
+        if finalize_pre_handoff {
+            // The turn never crossed the agent boundary, so there is no
+            // execution process to signal. Finish the cancellation here.
+            self.finish_native_cancel(session_id)
+                .await
+                .map_err(DomainStoreError::Storage)?;
+            receipt.status = crate::session_domain::CancelStatus::Cancelled;
+            receipt.reason = None;
+            return Ok(receipt);
+        }
+        if should_dispatch && sender.is_none_or(|sender| sender.send(()).is_err()) {
+            let reason = "The execution tool is no longer receiving stop requests";
+            self.session_domain
+                .reject_cancel(session_id, turn_id, reason)?;
+            receipt.status = crate::session_domain::CancelStatus::Rejected;
+            receipt.reason = Some(reason.into());
+        }
+        Ok(receipt)
+    }
+
+    pub(crate) fn reject_native_cancel(&self, session_id: &str, reason: &str) {
+        if let Ok(turn_id) = DOMAIN_TURN_ID.try_with(Clone::clone)
+            && let Err(error) = self
+                .session_domain
+                .reject_cancel(session_id, &turn_id, reason)
+        {
+            eprintln!("Unable to record rejected stop request for {session_id}: {error}");
+        }
+    }
+
+    pub(crate) async fn finish_native_cancel(&self, session_id: &str) -> Result<(), String> {
+        if !self.bound_domain_turn_is_active(session_id) {
+            return Ok(());
+        }
+        self.try_project_agent_event(
+            session_id,
+            AgentProjection::TurnStatus {
+                status: TurnStatus::Cancelled,
+                error: None,
+            },
+        )?;
+        self.clear_pending_approval(session_id).await;
+        let preview = self.latest_assistant_preview(session_id).await;
+        self.patch_session(session_id, SessionStatus::Interrupted, preview)
+            .await;
+        self.publish_event(SessionEvent::SessionStatus(SessionStatusEvent {
+            session_id: session_id.to_owned(),
+            status: SessionStatus::Interrupted,
+            error_message: None,
+        }));
+        Ok(())
     }
 
     pub async fn cancel_turn_if_current(
@@ -2880,6 +4753,7 @@ impl AppState {
         // Commit cancellation before notifying the provider. A fast interrupt
         // response can otherwise finish the domain turn during the grace period.
         if should_interrupt && let Some(turn_id) = cancelled_domain_turn_id.as_deref() {
+            self.flush_stream_snapshot(&canonical_session_id);
             self.session_domain.project_agent_event(
                 &canonical_session_id,
                 turn_id,
@@ -2970,12 +4844,108 @@ impl AppState {
         request_id: &str,
         choice: ApprovalChoice,
     ) -> Result<(), String> {
+        self.forward_approval(session_id, request_id, choice, None)
+            .await
+    }
+
+    pub(crate) async fn request_domain_approval(
+        self: &Arc<Self>,
+        session_id: &str,
+        turn_id: &str,
+        request_id: &str,
+        command_id: &str,
+        choice: ApprovalChoice,
+    ) -> Result<(crate::session_domain::ApprovalDecisionResult, bool), DomainStoreError> {
+        if crate::workspace_agent::session_management::is_deleted(self, session_id).await {
+            return Err(DomainStoreError::NotFound(
+                "Session no longer exists".into(),
+            ));
+        }
+        let (receipt, dispatch) = self.session_domain.accept_approval_decision(
+            session_id,
+            turn_id,
+            request_id,
+            command_id,
+            choice.clone(),
+        )?;
+        if dispatch {
+            let state = Arc::clone(self);
+            let (session, turn, request) = (
+                session_id.to_owned(),
+                turn_id.to_owned(),
+                request_id.to_owned(),
+            );
+            tokio::spawn(async move {
+                let result = state
+                    .forward_approval(&session, &request, choice, Some(&turn))
+                    .await;
+                if let Err(reason) = result
+                    && let Err(error) = state
+                        .session_domain
+                        .reject_approval_decision(&session, &turn, &request, &reason)
+                {
+                    eprintln!("Unable to record rejected approval for {session}: {error}");
+                }
+            });
+        }
+        Ok((receipt, dispatch))
+    }
+
+    pub(crate) fn approval_requires_confirmation(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> bool {
+        let Ok(turn_id) = DOMAIN_TURN_ID.try_with(Clone::clone) else {
+            return false;
+        };
+        self.session_domain
+            .event_snapshot(session_id, Some(&turn_id))
+            .ok()
+            .flatten()
+            .and_then(|(_, turn)| turn)
+            .is_some_and(|turn| {
+                turn.segments
+                    .iter()
+                    .flat_map(|segment| &segment.activities)
+                    .any(|activity| {
+                        activity.id == request_id
+                            && activity.kind == ActivityKind::Approval
+                            && activity.payload.get("submitted_choice").is_some()
+                    })
+            })
+    }
+
+    async fn forward_approval(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        choice: ApprovalChoice,
+        expected_turn_id: Option<&str>,
+    ) -> Result<(), String> {
         debug_log!("[approval] submit session={session_id} request={request_id} choice={choice:?}");
-        let (sender, always_allow_command) = {
-            let runtime = self.runtime.lock().await;
+        let always_allow_command = {
+            let mut runtime = self.runtime.lock().await;
             let session = runtime
-                .get(session_id)
+                .get_mut(session_id)
                 .ok_or_else(|| format!("unknown session: {session_id}"))?;
+            if let Some(expected) = expected_turn_id
+                && (session.current_turn_id.as_deref() != Some(expected)
+                    || self.session_domain.active_turn_id(session_id)?.as_deref() != Some(expected))
+            {
+                return Err("The active turn changed".into());
+            }
+            if let Some((_, submitted)) = session
+                .submitted_approval
+                .as_ref()
+                .filter(|(id, _)| id == request_id)
+            {
+                return if *submitted == choice {
+                    Ok(())
+                } else {
+                    Err("another device already submitted a decision for this request".into())
+                };
+            }
             let already_resolved =
                 session.last_resolved_approval_request_id.as_deref() == Some(request_id);
             let pending = match session.pending_approval.as_ref() {
@@ -2992,35 +4962,20 @@ impl AppState {
             if !pending.resolvable {
                 return Err("this approval request cannot be resolved from client".to_string());
             }
-            let sender = session.approval_tx.clone().ok_or_else(|| {
-                if already_resolved {
-                    "approval already resolved".to_string()
-                } else {
-                    "approval channel is not available".to_string()
-                }
-            })?;
-            let command = matches!(choice, ApprovalChoice::AlwaysAllow)
-                .then(|| pending.command.clone())
-                .flatten();
-            (sender, command)
-        };
-
-        if sender.send(choice).is_err() {
-            let runtime = self.runtime.lock().await;
-            let session = runtime
-                .get(session_id)
-                .ok_or_else(|| format!("unknown session: {session_id}"))?;
-            let already_resolved =
-                session.last_resolved_approval_request_id.as_deref() == Some(request_id);
-            let still_pending = session
-                .pending_approval
+            let sender = session
+                .approval_tx
                 .as_ref()
-                .map(|pending| pending.request_id.as_str() == request_id)
-                .unwrap_or(false);
-            if !already_resolved && still_pending {
-                return Err("failed to forward approval to provider process".to_string());
-            }
-        }
+                .ok_or("approval channel is not available")?;
+            let command = (expected_turn_id.is_none()
+                && matches!(choice, ApprovalChoice::AlwaysAllow))
+            .then(|| pending.command.clone())
+            .flatten();
+            sender
+                .send(choice.clone())
+                .map_err(|_| "failed to forward approval to provider process")?;
+            session.submitted_approval = Some((request_id.to_owned(), choice));
+            command
+        };
 
         if let Some(command) = always_allow_command {
             let project_root = self.project_root_path_for_session(session_id).await?;
@@ -3069,10 +5024,24 @@ impl AppState {
                 .mi_push_reg_id
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty()),
+            disabled_notifications: ["approval", "reply", "input", "failure"]
+                .into_iter()
+                .filter(|kind| input.disabled_notifications.iter().any(|item| item == kind))
+                .map(str::to_owned)
+                .collect(),
+            notification_sound_mode: input
+                .notification_sound_mode
+                .filter(|mode| matches!(mode.as_str(), "all" | "importantOnly" | "muted")),
+            bridge_target: input.bridge_target.filter(|target| {
+                target.len() == 64
+                    && target
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            }),
             updated_at: Utc::now(),
         };
 
-        let snapshot = {
+        {
             let mut devices = self.devices.write().await;
             // A regenerated client ID must not register the same physical
             // push destination twice.
@@ -3083,10 +5052,36 @@ impl AppState {
                             && device.mi_push_reg_id == existing.mi_push_reg_id)
             });
             devices.insert(client_id.to_string(), device.clone());
-            devices.clone()
-        };
-        save_device_registrations(&snapshot);
+            save_device_registrations(&devices);
+        }
         device
+    }
+
+    pub async fn emit_codex_commentary(&self, session_id: &str, item_id: &str, content: String) {
+        if !self.bound_domain_turn_is_active(session_id) {
+            return;
+        }
+        self.flush_stream_snapshot(session_id);
+        let message_id = format!("codex-commentary-{item_id}");
+        let message = ChatMessage {
+            assistant_phase: Some(crate::models::AssistantPhase::Commentary),
+            id: message_id.clone(),
+            session_id: session_id.to_string(),
+            role: MessageRole::Assistant,
+            content: content.clone(),
+            created_at: Utc::now(),
+        };
+        self.push_message(message.clone()).await;
+        self.publish_event(SessionEvent::MessageCreated(message));
+        self.project_agent_event(
+            session_id,
+            AgentProjection::AssistantMessage {
+                message_id,
+                purpose: MessagePurpose::Commentary,
+                state: EntityState::Completed,
+                content,
+            },
+        );
     }
 
     pub async fn emit_assistant_message_snapshot(
@@ -3103,26 +5098,14 @@ impl AppState {
             let mut messages = self.messages.write().await;
             if let Some(message) = messages
                 .get_mut(session_id)
+                .map(Arc::make_mut)
                 .and_then(|items| items.iter_mut().find(|item| item.id == message_id))
             {
                 message.content = content.clone();
             }
         }
-
-        self.publish_event(SessionEvent::MessageSnapshot(MessageSnapshotEvent {
-            session_id: session_id.to_string(),
-            message_id: message_id.to_string(),
-            content: content.clone(),
-        }));
-        self.project_agent_event(
-            session_id,
-            AgentProjection::AssistantMessage {
-                message_id: message_id.to_string(),
-                purpose: MessagePurpose::Final,
-                state: EntityState::Running,
-                content: content.to_string(),
-            },
-        );
+        let turn_id = DOMAIN_TURN_ID.try_with(Clone::clone).ok();
+        self.enqueue_stream_snapshot(session_id, message_id, &content, turn_id);
     }
 
     pub async fn emit_system_message(&self, session_id: &str, content: impl Into<String>) {
@@ -3145,6 +5128,7 @@ impl AppState {
         .await;
 
         let message = ChatMessage {
+            assistant_phase: None,
             id: Uuid::new_v4().to_string(),
             session_id: session_id.to_string(),
             role: MessageRole::System,
@@ -3179,8 +5163,7 @@ impl AppState {
             session_id,
             activity.correlation_key.as_deref().map(|key| {
                 let turn_id = DOMAIN_TURN_ID.try_with(Clone::clone).unwrap_or_default();
-                let digest = Sha256::digest(format!("{session_id}\0{turn_id}\0{key}").as_bytes());
-                format!("provider:{digest:x}")
+                provider_activity_id(session_id, &turn_id, key)
             }),
             activity.kind,
             activity.state,
@@ -3190,7 +5173,13 @@ impl AppState {
             activity.payload,
         )
         .await;
+        self.publish_provider_activity_message(session_id, content)
+            .await;
+    }
+
+    async fn publish_provider_activity_message(&self, session_id: &str, content: String) {
         let message = ChatMessage {
+            assistant_phase: None,
             id: Uuid::new_v4().to_string(),
             session_id: session_id.to_string(),
             role: MessageRole::System,
@@ -3258,10 +5247,27 @@ impl AppState {
         );
     }
 
+    pub(crate) fn record_generated_file(&self, session_id: &str, tool_id: &str, path: String) {
+        if path.trim().is_empty() {
+            return;
+        }
+        self.project_agent_event(
+            session_id,
+            AgentProjection::Artifact {
+                artifact_id: format!("claude:written-file:{tool_id}"),
+                kind: ArtifactKind::GeneratedFile,
+                state: EntityState::Completed,
+                source_activity_id: None,
+                payload: serde_json::json!({"path": path}),
+            },
+        );
+    }
+
     pub async fn emit_session_diff(&self, mut event: SessionDiffEvent) {
         if !self.bound_domain_turn_is_active(&event.session_id) {
             return;
         }
+        self.flush_stream_snapshot(&event.session_id);
         if let Some(patch) = event.patch.as_mut() {
             if patch.chars().count() > Self::MAX_PERSISTED_DIFF_CHARS {
                 *patch = format!(
@@ -3307,26 +5313,32 @@ impl AppState {
         session_id: &str,
         message_id: &str,
     ) -> Result<(), String> {
+        self.finish_assistant_message_with_text(session_id, message_id, None, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn finish_assistant_message_with_text(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        final_text: Option<String>,
+        provider_activities: Vec<ProviderActivity>,
+    ) -> Result<(), String> {
         if !self.bound_domain_turn_is_active(session_id) {
             return Ok(());
         }
-        let mut assistant_message = {
-            let mut messages = self.messages.write().await;
-            let message = messages
-                .get(session_id)
-                .and_then(|items| items.iter().find(|item| item.id == message_id))
-                .cloned()
-                .ok_or_else(|| format!("unknown message: {message_id}"))?;
-            if let Some(stored) = messages
-                .get_mut(session_id)
-                .and_then(|items| items.iter_mut().find(|item| item.id == message_id))
-            {
-                stored.clone()
-            } else {
-                message
-            }
-        };
-        if let Some(provider_message) = self
+        self.flush_stream_snapshot(session_id);
+        let mut assistant_message = self
+            .messages
+            .read()
+            .await
+            .get(session_id)
+            .and_then(|items| items.iter().find(|item| item.id == message_id))
+            .cloned()
+            .ok_or_else(|| format!("unknown message: {message_id}"))?;
+        if let Some(final_text) = final_text {
+            assistant_message.content = final_text;
+        } else if let Some(provider_message) = self
             .refresh_provider_final_assistant_message(session_id, &assistant_message)
             .await
         {
@@ -3334,6 +5346,34 @@ impl AppState {
         }
         let content = assistant_message.content.clone();
         let assistant_message_id = assistant_message.id.clone();
+        let activity_titles = provider_activities
+            .iter()
+            .map(|activity| activity.title.clone())
+            .collect::<Vec<_>>();
+        let turn_id = DOMAIN_TURN_ID.try_with(Clone::clone).unwrap_or_default();
+        let activities = provider_activity_updates(session_id, &turn_id, provider_activities);
+        self.try_project_agent_event(
+            session_id,
+            AgentProjection::FinalReply {
+                message_id: assistant_message_id.clone(),
+                content: content.clone(),
+                activities,
+            },
+        )?;
+        for title in activity_titles {
+            self.publish_provider_activity_message(session_id, title)
+                .await;
+        }
+        if let Some(cached) = self
+            .messages
+            .write()
+            .await
+            .get_mut(session_id)
+            .map(Arc::make_mut)
+            .and_then(|messages| messages.iter_mut().find(|message| message.id == message_id))
+        {
+            *cached = assistant_message.clone();
+        }
 
         // Metadata persistence must not keep a completed provider turn alive.
         // `patch_session` updates the in-memory session before awaiting disk I/O,
@@ -3351,22 +5391,6 @@ impl AppState {
             status: SessionStatus::Idle,
             error_message: None,
         }));
-        self.try_project_agent_event(
-            session_id,
-            AgentProjection::AssistantMessage {
-                message_id: assistant_message_id.clone(),
-                purpose: MessagePurpose::Final,
-                state: EntityState::Completed,
-                content: content.clone(),
-            },
-        )?;
-        self.try_project_agent_event(
-            session_id,
-            AgentProjection::TurnStatus {
-                status: TurnStatus::Completed,
-                error: None,
-            },
-        )?;
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             self.mark_session_unread(session_id, &assistant_message_id),
@@ -3407,11 +5431,12 @@ impl AppState {
             .find(|message| Self::is_final_assistant_candidate(current, message))
             .cloned()?;
         if provider_final.content.len() < current.content.len()
-            && !Self::is_assistant_message_aggregate(current, &provider_final)
+            && !Self::is_assistant_message_final_block(current, &provider_final)
         {
             return None;
         }
-        let final_message = ChatMessage {
+        Some(ChatMessage {
+            assistant_phase: provider_final.assistant_phase,
             id: current.id.clone(),
             session_id: current.session_id.clone(),
             role: current.role.clone(),
@@ -3419,27 +5444,14 @@ impl AppState {
             // Never let provider clock skew move the reply before the bridge's
             // turn anchor, while retaining provider order for multi-part replies.
             created_at: provider_final.created_at.max(current.created_at),
-        };
-        let local_messages = self.messages.read().await.get(session_id).cloned()?;
-        let merged = local_messages
-            .into_iter()
-            .map(|message| {
-                if message.id == current.id {
-                    final_message.clone()
-                } else {
-                    message
-                }
-            })
-            .collect::<Vec<_>>();
-        self.messages
-            .write()
-            .await
-            .insert(session_id.to_string(), merged);
-        Some(final_message)
+        })
     }
 
     fn is_final_assistant_candidate(current: &ChatMessage, candidate: &ChatMessage) -> bool {
-        if current.role != MessageRole::Assistant || candidate.role != MessageRole::Assistant {
+        if current.role != MessageRole::Assistant
+            || candidate.role != MessageRole::Assistant
+            || candidate.assistant_phase == Some(crate::models::AssistantPhase::Commentary)
+        {
             return false;
         }
         if current.session_id != candidate.session_id {
@@ -3461,10 +5473,16 @@ impl AppState {
         if current_content.is_empty() || candidate_content.is_empty() {
             return false;
         }
+        if Self::is_assistant_message_aggregate(current, candidate) {
+            // De-aggregating may only pick the aggregate's final block. Anything
+            // earlier inside it is a progress block from a provider snapshot
+            // that trails the stream; replacing the aggregate with it would
+            // truncate a completed reply.
+            return Self::is_assistant_message_final_block(current, candidate);
+        }
         candidate_content.starts_with(current_content)
             || current_content.starts_with(candidate_content)
             || current_content == candidate_content
-            || Self::is_assistant_message_aggregate(current, candidate)
     }
 
     fn is_assistant_message_aggregate(current: &ChatMessage, candidate: &ChatMessage) -> bool {
@@ -3475,10 +5493,24 @@ impl AppState {
             && current_content.contains("\n\n---\n\n")
     }
 
+    /// True when `candidate` is the trailing block of a multi-block aggregate.
+    ///
+    /// A `thread/turns/list` snapshot can trail the notification stream and end
+    /// at an earlier progress message. Such a fragment must never replace the
+    /// aggregate that already holds the final answer.
+    fn is_assistant_message_final_block(current: &ChatMessage, candidate: &ChatMessage) -> bool {
+        let current_content = current.content.trim();
+        let candidate_content = candidate.content.trim();
+        current_content
+            .rsplit_once("\n\n---\n\n")
+            .is_some_and(|(_, last_block)| last_block.trim() == candidate_content)
+    }
+
     pub async fn fail_session(&self, session_id: &str, message: String) {
         if !self.bound_domain_turn_is_active(session_id) {
             return;
         }
+        self.flush_stream_snapshot(session_id);
         // A client message is cached optimistically before the provider starts. A
         // failed turn must not make a retry with the same id look successful. There
         // can only be one in-flight message per session, so remove all cached
@@ -3507,6 +5539,8 @@ impl AppState {
                 error: Some(message),
             },
         );
+        self.send_session_alert(session_id, "failure", "任务失败")
+            .await;
     }
 
     pub async fn fail_domain_turn(&self, session_id: &str, turn_id: &str, message: String) {
@@ -3583,12 +5617,19 @@ impl AppState {
     }
 
     pub async fn provider_session_ref(&self, session_id: &str) -> Option<String> {
-        if let Some(session_ref) = self
-            .provider_session_ref_chain(session_id)
-            .await
-            .into_iter()
-            .last()
-        {
+        let session_ref = {
+            let runtime = self.runtime.lock().await;
+            provider_session_ref_chain_from_runtime(&runtime, session_id)
+                .pop()
+                .or_else(|| {
+                    runtime
+                        .get(session_id)
+                        .and_then(|entry| entry.provider_session_ref.as_ref())
+                        .filter(|id| *id == session_id)
+                        .cloned()
+                })
+        };
+        if let Some(session_ref) = session_ref {
             return Some(session_ref);
         }
         let session = self.find_session(session_id).await?;
@@ -3596,7 +5637,7 @@ impl AppState {
         provider.default_runtime_ref(session_id).await
     }
 
-    async fn provider_session_ref_chain(&self, session_id: &str) -> Vec<String> {
+    pub(crate) async fn provider_session_ref_chain(&self, session_id: &str) -> Vec<String> {
         let runtime = self.runtime.lock().await;
         provider_session_ref_chain_from_runtime(&runtime, session_id)
     }
@@ -3677,6 +5718,52 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn follow_background_processes(
+        &self,
+        session_id: &str,
+        processes: &Arc<StdMutex<BackgroundProcesses>>,
+    ) {
+        if let Some(entry) = self.runtime.lock().await.get_mut(session_id)
+            && entry.turn_in_flight
+            && DOMAIN_TURN_ID
+                .try_with(|turn| entry.current_turn_id.as_ref() == Some(turn))
+                .unwrap_or(true)
+        {
+            entry.background_processes = Arc::downgrade(processes);
+        }
+    }
+
+    pub(crate) async fn background_processes_for(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<StdMutex<BackgroundProcesses>>> {
+        let runtime = self.runtime.lock().await;
+        let entry = runtime.get(session_id)?;
+        entry
+            .turn_in_flight
+            .then(|| entry.background_processes.upgrade())
+            .flatten()
+    }
+
+    pub(crate) async fn background_process_counts(&self) -> HashMap<String, usize> {
+        self.runtime
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, entry)| {
+                if !entry.turn_in_flight {
+                    return None;
+                }
+                let processes = entry.background_processes.upgrade()?;
+                let count = processes
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .count();
+                (count != 0).then(|| (id.clone(), count))
+            })
+            .collect()
+    }
+
     pub async fn clear_approval_sender(&self, session_id: &str) {
         let mut runtime = self.runtime.lock().await;
         if let Some(entry) = runtime.get_mut(session_id) {
@@ -3706,6 +5793,34 @@ impl AppState {
             }
         })
         .await;
+        if let Ok(turn_id) = DOMAIN_TURN_ID.try_with(Clone::clone) {
+            let expired = {
+                let mut pending = self
+                    .pending_pi_ui
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let keys = pending
+                    .iter()
+                    .filter(|((id, _), question)| {
+                        id == session_id && question.turn_id.as_ref() == Some(&turn_id)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>();
+                for key in &keys {
+                    pending.remove(key);
+                }
+                keys
+            };
+            for (session, request_id) in expired {
+                self.publish_event(SessionEvent::PiExtensionUiResolved(
+                    PiExtensionUiResolvedEvent {
+                        session_id: session,
+                        request_id,
+                        cancelled: true,
+                    },
+                ));
+            }
+        }
         if let Err(error) = self.flush_pending_session_metadata().await {
             eprintln!("failed to flush session metadata at turn completion: {error}");
         }
@@ -3758,9 +5873,13 @@ impl AppState {
         let sender = runtime
             .get(&session_id)
             .filter(|entry| entry.current_turn_id.as_deref() == Some(turn_id))
-            .and_then(|entry| entry.execution_check_tx.as_ref());
+            .and_then(|entry| entry.execution_check_tx.as_ref())
+            .filter(|sender| !sender.is_closed());
         let Some(sender) = sender else {
-            return Ok(false);
+            drop(runtime);
+            self.reconcile_unconfirmed_codex_turns(Some(&session_id))
+                .await?;
+            return Ok(self.session_domain.active_turn_id(&session_id)?.as_deref() != Some(turn_id));
         };
         let already_checking = snapshot
             .as_ref()
@@ -3876,6 +5995,25 @@ impl AppState {
             entry.pending_approval = Some(request.clone());
             entry.last_resolved_approval_request_id = None;
             entry.interrupted = false;
+            self.project_agent_event(
+                session_id,
+                AgentProjection::Activity {
+                    activity_id: request.request_id.clone(),
+                    kind: ActivityKind::Approval,
+                    state: EntityState::AwaitingApproval,
+                    title: "等待审批".to_string(),
+                    primary: request.command.clone().or_else(|| request.reason.clone()),
+                    secondary: Vec::new(),
+                    payload: serde_json::to_value(&request).unwrap_or_default(),
+                },
+            );
+            self.project_agent_event(
+                session_id,
+                AgentProjection::TurnStatus {
+                    status: TurnStatus::AwaitingApproval,
+                    error: None,
+                },
+            );
         })
         .await;
         self.patch_session(
@@ -3911,25 +6049,6 @@ impl AppState {
             status: SessionStatus::AwaitingApproval,
             error_message: None,
         }));
-        self.project_agent_event(
-            session_id,
-            AgentProjection::Activity {
-                activity_id: request.request_id.clone(),
-                kind: ActivityKind::Approval,
-                state: EntityState::AwaitingApproval,
-                title: "等待审批".to_string(),
-                primary: request.command.clone().or_else(|| request.reason.clone()),
-                secondary: Vec::new(),
-                payload: serde_json::to_value(&request).unwrap_or_default(),
-            },
-        );
-        self.project_agent_event(
-            session_id,
-            AgentProjection::TurnStatus {
-                status: TurnStatus::AwaitingApproval,
-                error: None,
-            },
-        );
     }
 
     pub async fn request_pi_extension_ui(
@@ -3937,9 +6056,20 @@ impl AppState {
         session_id: &str,
         request: PiExtensionUiRequest,
     ) -> Result<oneshot::Receiver<PiExtensionUiResponseInput>, String> {
-        if self.find_session(session_id).await.is_none() {
-            return Err("session not found".to_string());
-        }
+        let session = self
+            .find_session(session_id)
+            .await
+            .ok_or("session not found")?;
+        let needs_input = request.needs_user_input();
+        let is_agent_question = request.is_agent_question();
+        let turn_id = DOMAIN_TURN_ID
+            .try_with(Clone::clone)
+            .ok()
+            .filter(|_| needs_input || is_agent_question);
+        let projects_question = needs_input
+            && (session.agent == AgentKind::Codex
+                || is_agent_question
+                || request.method == "mcp_elicitation");
         let key = (session_id.to_string(), request.request_id.clone());
         let (tx, rx) = oneshot::channel();
         {
@@ -3950,11 +6080,32 @@ impl AppState {
             if pending.contains_key(&key) {
                 return Err("duplicate Pi extension UI request id".to_string());
             }
+            if let Some(turn_id) = &turn_id
+                && projects_question
+            {
+                self.session_domain.project_agent_event(
+                    session_id,
+                    turn_id,
+                    AgentProjection::Activity {
+                        activity_id: crate::session_domain_store::question_activity_id(
+                            &request.request_id,
+                        ),
+                        kind: ActivityKind::Question,
+                        state: EntityState::Pending,
+                        title: "等待补充信息".into(),
+                        primary: None,
+                        secondary: vec![],
+                        payload: serde_json::to_value(&request)
+                            .map_err(|error| error.to_string())?,
+                    },
+                )?;
+            }
             pending.insert(
                 key,
                 PendingPiExtensionUi {
                     request: request.clone(),
                     sender: tx,
+                    turn_id: turn_id.clone(),
                 },
             );
         }
@@ -3964,7 +6115,48 @@ impl AppState {
                 request,
             },
         ));
+        if needs_input {
+            self.send_session_alert(session_id, "input", "需要输入")
+                .await;
+        }
         Ok(rx)
+    }
+
+    async fn send_session_alert(&self, session_id: &str, kind: &'static str, title: &'static str) {
+        let Some(mut session) = self.find_session(session_id).await else {
+            return;
+        };
+        let devices = self
+            .devices
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        if devices.is_empty() {
+            return;
+        }
+        self.resolve_session_summary_title(&mut session).await;
+        let push = self.push.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                push.send_session_alert(session, kind, title, devices).await;
+            });
+        } else {
+            // Pi extension host calls can poll this future outside a Tokio
+            // reactor; run the fire-and-forget push on its own thread there.
+            std::thread::spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => {
+                        runtime.block_on(push.send_session_alert(session, kind, title, devices))
+                    }
+                    Err(_) => {}
+                }
+            });
+        }
     }
 
     pub fn publish_pi_extension_commands(
@@ -4010,12 +6202,26 @@ impl AppState {
         response: PiExtensionUiResponseInput,
     ) -> Result<(), String> {
         let key = (session_id.to_string(), request_id.to_string());
-        let pending = self
-            .pending_pi_ui
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&key)
-            .ok_or_else(|| "Pi extension UI request not found or already resolved".to_string())?;
+        let pending = {
+            let mut pending = self
+                .pending_pi_ui
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending
+                .get(&key)
+                .is_some_and(|entry| entry.request.is_agent_question())
+                && !response.cancelled
+                && !response
+                    .value
+                    .as_ref()
+                    .is_some_and(serde_json::Value::is_object)
+            {
+                return Err("Agent question answers must be provided by question ID".into());
+            }
+            pending.remove(&key).ok_or_else(|| {
+                "Pi extension UI request not found or already resolved".to_string()
+            })?
+        };
         let cancelled = response.cancelled;
         pending
             .sender
@@ -4031,11 +6237,92 @@ impl AppState {
         Ok(())
     }
 
+    pub(crate) async fn request_domain_answer(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        request_id: &str,
+        command_id: &str,
+        response: PiExtensionUiResponseInput,
+    ) -> Result<(crate::session_domain::AnswerDecisionResult, bool), DomainStoreError> {
+        if crate::workspace_agent::session_management::is_deleted(self, session_id).await {
+            return Err(DomainStoreError::NotFound(
+                "Session no longer exists".into(),
+            ));
+        }
+        let key = (session_id.to_owned(), request_id.to_owned());
+        let mut pending = self
+            .pending_pi_ui
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let available = pending
+            .get(&key)
+            .is_some_and(|entry| entry.turn_id.as_deref() == Some(turn_id));
+        let (receipt, dispatch) = self.session_domain.accept_answer(
+            session_id, turn_id, request_id, command_id, &response, available,
+        )?;
+        if dispatch {
+            let sender = pending
+                .remove(&key)
+                .expect("checked the question under the pending lock")
+                .sender;
+            if sender.send(response).is_err() {
+                let reason = "The execution tool is no longer receiving an answer";
+                self.session_domain
+                    .settle_answer(session_id, turn_id, request_id, Some(reason))?;
+                return Ok((
+                    crate::session_domain::AnswerDecisionResult {
+                        status: crate::session_domain::DecisionStatus::Rejected,
+                        reason: Some(reason.into()),
+                        ..receipt
+                    },
+                    false,
+                ));
+            }
+        }
+        Ok((receipt, dispatch))
+    }
+
+    pub(crate) fn confirm_native_answer(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        cancelled: bool,
+    ) {
+        let Ok(turn_id) = DOMAIN_TURN_ID.try_with(Clone::clone) else {
+            return;
+        };
+        if let Err(error) = self
+            .session_domain
+            .settle_answer(session_id, &turn_id, request_id, None)
+        {
+            eprintln!("Unable to record confirmed answer for {session_id}: {error}");
+            return;
+        }
+        self.publish_event(SessionEvent::PiExtensionUiResolved(
+            PiExtensionUiResolvedEvent {
+                session_id: session_id.to_owned(),
+                request_id: request_id.to_owned(),
+                cancelled,
+            },
+        ));
+    }
+
     pub(crate) fn cancel_pi_extension_ui_sync(&self, session_id: &str, request_id: &str) {
-        self.pending_pi_ui
+        let removed = self
+            .pending_pi_ui
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(session_id.to_string(), request_id.to_string()));
+        if removed.is_some() {
+            self.publish_event(SessionEvent::PiExtensionUiResolved(
+                PiExtensionUiResolvedEvent {
+                    session_id: session_id.to_owned(),
+                    request_id: request_id.to_owned(),
+                    cancelled: true,
+                },
+            ));
+        }
     }
 
     pub async fn resolve_approval(
@@ -4049,6 +6336,9 @@ impl AppState {
         );
         let preview = approval_choice_preview(&choice).to_string();
         let mut resolved = false;
+        let mut remember_rule = None;
+        let durable = matches!(choice, ApprovalChoice::AlwaysAllow)
+            && self.approval_requires_confirmation(session_id, request_id);
         self.update_runtime_state(session_id, |entry| {
             if entry.last_resolved_approval_request_id.as_deref() == Some(request_id)
                 || entry
@@ -4059,6 +6349,12 @@ impl AppState {
                 return;
             }
             resolved = true;
+            if durable {
+                remember_rule = entry
+                    .pending_approval
+                    .as_ref()
+                    .and_then(|pending| pending.command.clone());
+            }
             entry.pending_approval = None;
             entry.last_resolved_approval_request_id = Some(request_id.to_string());
             entry.interrupted = false;
@@ -4092,6 +6388,14 @@ impl AppState {
                 payload: serde_json::json!({ "choice": choice }),
             },
         );
+        if let Some(command) = remember_rule
+            && let Ok(project_root) = self.project_root_path_for_session(session_id).await
+            && let Err(error) = self
+                .remember_ai_approval_rule(Path::new(&project_root), &command)
+                .await
+        {
+            eprintln!("Unable to remember the confirmed approval rule: {error}");
+        }
         self.project_active_turn_event(
             session_id,
             AgentProjection::TurnStatus {
@@ -4118,10 +6422,7 @@ impl AppState {
 
     async fn push_message(&self, message: ChatMessage) {
         let mut messages = self.messages.write().await;
-        messages
-            .entry(message.session_id.clone())
-            .or_default()
-            .push(message);
+        Arc::make_mut(messages.entry(message.session_id.clone()).or_default()).push(message);
     }
 
     /// If the in-memory message cache has no entry for this session yet,
@@ -4146,10 +6447,11 @@ impl AppState {
             .unwrap_or_else(|| session_id.to_string());
         if let Some(existing) = provider.list_messages(&provider_session_id).await {
             let existing = MessageProjection::normalize_provider(session_id, existing);
-            self.messages
-                .write()
-                .await
-                .insert(session_id.to_string(), existing);
+            let mut messages = self.messages.write().await;
+            let cached = messages.entry(session_id.to_string()).or_default();
+            if cached.is_empty() {
+                *cached = Arc::new(existing);
+            }
         }
     }
 
@@ -4207,12 +6509,13 @@ impl AppState {
             return Ok(());
         };
         session.unread_count = 1;
-        let summary = session.clone();
+        let mut summary = session.clone();
         unread_message_ids.insert(session_id.to_string(), message_id.to_string());
         drop(sessions);
         drop(unread_message_ids);
         self.persist_canonical_session(&summary).await?;
         self.invalidate_list_cache().await;
+        self.resolve_session_summary_title(&mut summary).await;
         self.publish_event(SessionEvent::SessionSnapshot(summary));
         Ok(())
     }
@@ -4249,7 +6552,7 @@ impl AppState {
             session.unread_count = 0;
             unread_message_ids.remove(session_id);
         }
-        let summary = session.clone();
+        let mut summary = session.clone();
         drop(sessions);
         drop(unread_message_ids);
         if changed {
@@ -4257,6 +6560,9 @@ impl AppState {
                 .await
                 .map_err(MarkSessionReadError::Persistence)?;
             self.invalidate_list_cache().await;
+        }
+        self.resolve_session_summary_title(&mut summary).await;
+        if changed {
             self.publish_event(SessionEvent::SessionSnapshot(summary.clone()));
             self.session_domain
                 .mark_read(session_id)
@@ -4277,11 +6583,12 @@ impl AppState {
         }
         session.unread_count = 0;
         unread_message_ids.remove(session_id);
-        let summary = session.clone();
+        let mut summary = session.clone();
         drop(sessions);
         drop(unread_message_ids);
         self.persist_canonical_session(&summary).await?;
         self.invalidate_list_cache().await;
+        self.resolve_session_summary_title(&mut summary).await;
         self.publish_event(SessionEvent::SessionSnapshot(summary));
         self.session_domain.mark_read(session_id)?;
         Ok(())
@@ -4337,8 +6644,9 @@ impl AppState {
             .await
             .insert(session.id.clone(), session.clone());
         self.persist_canonical_session(&session).await?;
-        self.session_domain.sync_session_metadata(&session)?;
         self.invalidate_list_cache().await;
+        self.resolve_session_summary_title(&mut session).await;
+        self.session_domain.sync_session_metadata(&session)?;
         Ok(())
     }
 
@@ -4349,6 +6657,18 @@ impl AppState {
         reasoning_effort: Option<Option<crate::models::ReasoningEffort>>,
         model: Option<Option<String>>,
     ) -> Result<SessionSummary, String> {
+        if let Some(next) = provider_id.as_ref()
+            && let Some(current) = self.find_session(session_id).await
+            && current.agent == AgentKind::Acp
+            && current.provider_id != *next
+            && [current.provider_id.as_deref(), next.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(crate::agent_runtime_plugins::is_plugin_provider)
+            && self.provider_session_ref(session_id).await.is_some()
+        {
+            return Err("Start a new session to change its Agent runtime plugin".into());
+        }
         let mut sessions = self.sessions.write().await;
         let mut session = sessions.remove(session_id);
         drop(sessions);
@@ -4367,7 +6687,7 @@ impl AppState {
         }
         current.updated_at = Utc::now();
         let project_id = current.project_id.clone();
-        let summary = current.clone();
+        let mut summary = current.clone();
         self.sessions
             .write()
             .await
@@ -4375,6 +6695,7 @@ impl AppState {
         self.invalidate_list_cache().await;
         self.refresh_project_summary(&project_id).await;
         let _ = self.persist_canonical_session(&summary).await;
+        self.resolve_session_summary_title(&mut summary).await;
         self.session_domain.sync_session_metadata(&summary)?;
         Ok(summary)
     }
@@ -4409,6 +6730,7 @@ impl AppState {
         }
         let saved = async {
             self.persist_canonical_session(&session).await?;
+            self.resolve_session_summary_title(&mut session).await;
             self.session_domain.sync_session_metadata(&session)?;
             self.remember_approval_mode(mode).await
         }
@@ -4421,8 +6743,9 @@ impl AppState {
                     current.clone()
                 })
             };
-            if let Some(restored) = restored {
+            if let Some(mut restored) = restored {
                 let _ = self.persist_canonical_session(&restored).await;
+                self.resolve_session_summary_title(&mut restored).await;
                 let _ = self.session_domain.sync_session_metadata(&restored);
                 self.publish_event(SessionEvent::SessionSnapshot(restored));
             }
@@ -4616,7 +6939,7 @@ impl AppState {
         {
             let messages = self.messages.read().await;
             for (id, entry) in &mut metadata.sessions {
-                for message in messages.get(id).into_iter().flatten() {
+                for message in messages.get(id).into_iter().flat_map(|items| items.iter()) {
                     // Assistant histories belong to provider archives. Never
                     // clone them just to discard them before serialization.
                     match message.role {
@@ -4638,11 +6961,12 @@ impl AppState {
 
     async fn refresh_project_summary(&self, project_id: &str) {
         let cache = self.ensure_list_cache().await;
-        let sessions = cache
+        let mut sessions = cache
             .project_sessions
             .get(project_id)
             .cloned()
             .unwrap_or_default();
+        sessions.retain(|session| self.accepted_requirement_session(&session.id));
         let base_project = cache.projects_by_id.get(project_id).cloned();
         let mut projects = self.projects.write().await;
         let project = if let Some(project) = projects.get_mut(project_id) {
@@ -4746,9 +7070,14 @@ impl AppState {
         let provider_revisions = self.providers.catalog_revisions().await;
         let mut merged_projects = HashMap::new();
         let mut merged_sessions = HashMap::new();
+        let mut provider_titles = HashMap::new();
         for provider in self.providers.all() {
             merged_projects.extend(provider.list_projects().await);
-            merged_sessions.extend(provider.list_sessions().await);
+            let (sessions, titles) = provider.list_sessions_with_titles().await;
+            provider_titles.extend(titles.into_iter().filter(|(id, title)| {
+                title != id && !crate::workspace_agent::is_placeholder_title(title)
+            }));
+            merged_sessions.extend(sessions);
         }
 
         {
@@ -4846,6 +7175,24 @@ impl AppState {
             merged_sessions.insert(session_id, merged);
         }
 
+        let native_titles = merged_sessions
+            .values()
+            .filter_map(|session| {
+                let refs = provider_session_ref_chain_from_refs(&runtime_refs, &session.id);
+                let project_title = merged_projects
+                    .get(&session.project_id)
+                    .map(|project| format!("{} 会话", project.name));
+                refs.iter()
+                    .rev()
+                    .chain(std::iter::once(&session.id))
+                    .find_map(|id| {
+                        provider_titles
+                            .get(id)
+                            .filter(|title| project_title.as_ref() != Some(*title))
+                    })
+                    .map(|title| (session.id.clone(), title.clone()))
+            })
+            .collect();
         let mut all_sessions = merged_sessions.into_values().collect::<Vec<_>>();
         all_sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         // Acceptance Agent sessions are retained in the local store so the
@@ -4903,6 +7250,7 @@ impl AppState {
             projects,
             sessions,
             project_sessions,
+            native_titles,
         };
 
         let mut slot = self.list_cache.lock().await;
@@ -4928,13 +7276,6 @@ impl AppState {
             local_session.unread_count = local_session
                 .unread_count
                 .max(provider_session.unread_count);
-        }
-
-        if (local_session.title.trim().is_empty() || local_session.title.ends_with(" 会话"))
-            && !provider_session.title.trim().is_empty()
-            && !provider_session.title.ends_with(" 会话")
-        {
-            local_session.title = provider_session.title;
         }
 
         if (provider_is_newer
@@ -4982,6 +7323,107 @@ impl AppState {
     ) -> Option<Arc<dyn crate::adapter::AgentProvider>> {
         self.providers.get(agent)
     }
+}
+
+// An early import could create a second turn for an archived echo of a native
+// input. Require both sides of the exchange to match and a unique native turn.
+fn mirrored_imported_turns(
+    state: &SessionState,
+) -> impl Iterator<Item = &crate::session_domain::Turn> {
+    fn final_reply(turn: &crate::session_domain::Turn) -> Option<&str> {
+        turn.segments
+            .iter()
+            .rev()
+            .filter_map(|segment| segment.message.as_ref())
+            .find(|message| {
+                message.purpose == MessagePurpose::Final && !message.content.trim().is_empty()
+            })
+            .map(|message| message.content.trim())
+    }
+
+    state.turns.iter().filter(|imported| {
+        if !imported.id.starts_with("imported-turn-")
+            || imported.status != TurnStatus::Completed
+            || imported.user_message.content.trim().is_empty()
+        {
+            return false;
+        }
+        let Some(reply) = final_reply(imported) else {
+            return false;
+        };
+        state
+            .turns
+            .iter()
+            .filter(|native| {
+                !native.id.starts_with("imported-turn-")
+                    && native.status == TurnStatus::Completed
+                    && native.user_message.content == imported.user_message.content
+                    && (imported.user_message.created_at - native.user_message.created_at)
+                        .num_milliseconds()
+                        .abs()
+                        <= 30_000
+                    && native
+                        .completed_at
+                        .is_some_and(|end| imported.user_message.created_at <= end)
+                    && final_reply(native) == Some(reply)
+            })
+            .count()
+            == 1
+    })
+}
+
+fn project_session_history(mut state: SessionState, latest_turn_cancelled: bool) -> SessionState {
+    if state.session.status == DomainSessionStatus::Idle && latest_turn_cancelled {
+        state.session.status = DomainSessionStatus::Interrupted;
+    }
+    if state.session.agent == AgentKind::Codex {
+        let mirrored = mirrored_imported_turns(&state)
+            .map(|turn| turn.id.clone())
+            .collect::<HashSet<_>>();
+        state.turns.retain(|turn| !mirrored.contains(&turn.id));
+        for turn in &mut state.turns {
+            // Prefer the most recent copy, which retains its actual position
+            // after the progress messages leading up to the reply.
+            let mut final_texts = HashSet::new();
+            let mut duplicate_ids = HashSet::new();
+            for segment in turn.segments.iter().rev() {
+                let Some(message) = &segment.message else {
+                    continue;
+                };
+                if message.purpose == MessagePurpose::User {
+                    final_texts.clear();
+                } else if message.purpose == MessagePurpose::Final
+                    && message.state == EntityState::Completed
+                    && !message.content.trim().is_empty()
+                    && !final_texts.insert(message.content.trim())
+                {
+                    duplicate_ids.insert(segment.id.clone());
+                }
+            }
+            turn.segments
+                .retain(|segment| !duplicate_ids.contains(&segment.id));
+            if !duplicate_ids.is_empty() {
+                turn.final_assistant_message_id = turn
+                    .segments
+                    .iter()
+                    .rev()
+                    .filter_map(|segment| segment.message.as_ref())
+                    .find(|message| {
+                        message.purpose == MessagePurpose::Final
+                            && message.state == EntityState::Completed
+                    })
+                    .map(|message| message.id.clone());
+            }
+        }
+    } else if state.session.agent == AgentKind::ClaudeCode {
+        state.turns.retain(|turn| {
+            !crate::claude_store::is_local_command_metadata(&turn.user_message.content)
+        });
+        if state.session.title.contains("<paste") {
+            state.session.title = crate::claude_store::claude_title(&state.session.title);
+        }
+    }
+    state
 }
 
 fn completed_codex_history_is_ready(state: &SessionState, messages: &[ChatMessage]) -> bool {
@@ -5136,9 +7578,16 @@ pub(crate) async fn workspace_project_git_status(root_path: &str) -> Option<GitS
     }
     let mut command = tokio::process::Command::new("git");
     command
-        .args(["status", "--porcelain=v1", "--branch"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "--branch",
+        ])
         .current_dir(root_path)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C")
         .kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(2), command.output())
         .await
@@ -5221,6 +7670,10 @@ fn parse_git_branch_header(
         .split_once("...")
         .map_or((header, None), |(name, rest)| (name, Some(rest)));
     let name = name.trim();
+    let name = name
+        .strip_prefix("No commits yet on ")
+        .or_else(|| name.strip_prefix("Initial commit on "))
+        .unwrap_or(name);
     if !name.is_empty() && name != "HEAD (no branch)" {
         *branch = Some(name.to_string());
     }
@@ -5240,7 +7693,7 @@ fn parse_git_branch_header(
     }
 }
 
-fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     let git_path = root.join(".git");
     if git_path.is_dir() {
         return Some(git_path);
@@ -5273,6 +7726,11 @@ async fn load_persisted_runtime(path: &PathBuf) -> HashMap<String, PersistedSess
             .unwrap_or_default(),
         Err(_) => HashMap::new(),
     }
+}
+
+pub(crate) fn rotate_restored_session_log() -> Result<(), String> {
+    let path = domain_store_path(&session_metadata_store_path());
+    SessionDomainStore::open(&path)?.rotate_log_epoch()
 }
 
 fn domain_store_path(metadata_path: &Path) -> PathBuf {
@@ -5415,6 +7873,7 @@ mod tests {
     struct TestMessageProvider {
         revision: std::sync::atomic::AtomicU64,
         sessions: TokioMutex<HashMap<String, SessionSummary>>,
+        native_titles: TokioMutex<HashMap<String, String>>,
         messages: TokioMutex<HashMap<String, Vec<ChatMessage>>>,
         cancelled: TokioMutex<Vec<(String, Option<String>)>>,
     }
@@ -5424,6 +7883,7 @@ mod tests {
             Self {
                 revision: std::sync::atomic::AtomicU64::new(0),
                 sessions: TokioMutex::new(HashMap::new()),
+                native_titles: TokioMutex::new(HashMap::new()),
                 messages: TokioMutex::new(messages),
                 cancelled: TokioMutex::new(Vec::new()),
             }
@@ -5445,6 +7905,15 @@ mod tests {
                 .insert(session_id.into(), messages);
         }
 
+        async fn set_native_title(&self, session_id: &str, title: &str) {
+            self.native_titles
+                .lock()
+                .await
+                .insert(session_id.to_owned(), title.to_owned());
+            self.revision
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
         async fn cancelled_sessions(&self) -> Vec<(String, Option<String>)> {
             self.cancelled.lock().await.clone()
         }
@@ -5456,8 +7925,25 @@ mod tests {
             Some(self.revision.load(std::sync::atomic::Ordering::SeqCst))
         }
 
+        async fn message_revision(&self, session_id: &str) -> Option<String> {
+            self.messages
+                .lock()
+                .await
+                .get(session_id)
+                .map(|messages| messages.len().to_string())
+        }
+
         async fn list_sessions(&self) -> HashMap<String, SessionSummary> {
             self.sessions.lock().await.clone()
+        }
+
+        async fn list_sessions_with_titles(
+            &self,
+        ) -> (HashMap<String, SessionSummary>, HashMap<String, String>) {
+            (
+                self.list_sessions().await,
+                self.native_titles.lock().await.clone(),
+            )
         }
 
         async fn list_messages(&self, session_id: &str) -> Option<Vec<ChatMessage>> {
@@ -5544,6 +8030,7 @@ mod tests {
         created_at: chrono::DateTime<Utc>,
     ) -> ChatMessage {
         ChatMessage {
+            assistant_phase: None,
             id: id.to_string(),
             session_id: session_id.to_string(),
             role,
@@ -5580,12 +8067,203 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_input_names_default_session_in_detail_catalog_and_events() {
+        let (state, session) = metadata_test_state("first-input-title").await;
+        let project = state.find_project(&session.project_id).await.unwrap();
+        let mut default = session.clone();
+        default.title = format!("{} 会话", project.name);
+        state
+            .sessions
+            .write()
+            .await
+            .insert(default.id.clone(), default.clone());
+        state
+            .session_domain
+            .sync_session_metadata(&default)
+            .unwrap();
+
+        let command = CreateTurnCommand {
+            body_parts: None,
+            command_id: "name-command".into(),
+            turn_id: "name-turn".into(),
+            user_message_id: "name-input".into(),
+            content: "\nCheck the recent title\nDetails".into(),
+            attachments: Vec::new(),
+            input_mode: InputMode::Text,
+            system_prompt: None,
+            expected_session_version: None,
+            provider_id: None,
+            reasoning_effort: None,
+            model: None,
+        };
+        state
+            .create_domain_turn(&session.id, &command)
+            .await
+            .unwrap();
+        let detail = state.get_session(&session.id).await.unwrap();
+        let snapshot = state
+            .domain_session_state(&session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (event_session, _) = state
+            .domain_event_snapshot(&session.id, Some("name-turn"))
+            .unwrap()
+            .unwrap();
+        let catalog = state.list_domain_session_summaries(None).await.unwrap();
+        let recent = catalog.iter().find(|row| row.id == session.id).unwrap();
+
+        for title in [
+            &detail.session.title,
+            &snapshot.session.title,
+            &event_session.title,
+            &recent.title,
+        ] {
+            assert_eq!(title, "Check the recent title");
+        }
+        state
+            .update_session_title(&session.id, default.title.clone())
+            .await
+            .unwrap();
+        let renamed = state
+            .domain_session_state(&session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed.session.title, default.title);
+    }
+
+    #[tokio::test]
+    async fn native_session_title_replaces_temporary_title_across_surfaces() {
+        let provider = Arc::new(TestMessageProvider::new(HashMap::new()));
+        let registry = ProviderRegistry::from_map(HashMap::from([(
+            AgentKind::Codex,
+            provider.clone() as Arc<dyn AgentProvider>,
+        )]));
+        let state = test_state_with_providers("native-title", registry).await;
+        let project = state
+            .create_project(CreateProjectInput {
+                name: "Title fixture".into(),
+                root_path: std::env::temp_dir().to_string_lossy().into_owned(),
+            })
+            .await;
+        let input = CreateSessionInput {
+            client_session_id: Uuid::new_v4().to_string(),
+            project_id: project.id,
+            title: None,
+            agent: AgentKind::Codex,
+            brief_reply_mode: false,
+            approval_mode: Default::default(),
+            provider_id: None,
+            reasoning_effort: None,
+            model: None,
+        };
+        let session = state.create_user_session(input.clone()).await.unwrap();
+        let mut native = session.clone();
+        native.id = "agent-thread".into();
+        native.title = "Provider preview rather than a native name".into();
+        provider.set_session(native.clone()).await;
+        state
+            .set_provider_session_ref(&session.id, Some(native.id.clone()))
+            .await;
+        let command = CreateTurnCommand {
+            body_parts: None,
+            command_id: "title-command".into(),
+            turn_id: "title-turn".into(),
+            user_message_id: "title-user".into(),
+            content: "Inspect the interface then fix the layout".into(),
+            attachments: Vec::new(),
+            input_mode: InputMode::Text,
+            system_prompt: None,
+            expected_session_version: None,
+            provider_id: None,
+            reasoning_effort: None,
+            model: None,
+        };
+        state
+            .create_domain_turn(&session.id, &command)
+            .await
+            .unwrap();
+        state.poll_native_title_catalog().await.unwrap();
+        assert_eq!(
+            state.get_session(&session.id).await.unwrap().session.title,
+            "Inspect the interface th"
+        );
+
+        let agent_title = "Improve the interface layout on narrow screens";
+        provider.set_native_title(&native.id, agent_title).await;
+        state.poll_native_title_catalog().await.unwrap();
+        let (event, _) = state
+            .domain_event_snapshot(&session.id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.title, agent_title);
+        assert_eq!(
+            state.get_session(&session.id).await.unwrap().session.title,
+            agent_title
+        );
+        assert_eq!(
+            state
+                .domain_session_state(&session.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .session
+                .title,
+            agent_title
+        );
+        assert_eq!(
+            state
+                .list_project_sessions(&session.project_id)
+                .await
+                .unwrap()[0]
+                .title,
+            agent_title
+        );
+        assert_eq!(
+            state.list_domain_session_summaries(None).await.unwrap()[0].title,
+            agent_title
+        );
+
+        state
+            .update_session_title(&session.id, "My custom title".into())
+            .await
+            .unwrap();
+        provider
+            .set_native_title(&native.id, "A later title from the agent")
+            .await;
+        state.poll_native_title_catalog().await.unwrap();
+        assert_eq!(
+            state.get_session(&session.id).await.unwrap().session.title,
+            "My custom title"
+        );
+        assert_eq!(
+            state.list_domain_session_summaries(None).await.unwrap()[0].title,
+            "My custom title"
+        );
+
+        let named = state
+            .create_user_session(CreateSessionInput {
+                client_session_id: Uuid::new_v4().to_string(),
+                title: Some("Named on creation".into()),
+                ..input
+            })
+            .await
+            .unwrap();
+        provider.set_native_title(&named.id, agent_title).await;
+        assert_eq!(
+            state.get_session(&named.id).await.unwrap().session.title,
+            "Named on creation"
+        );
+    }
+
+    #[tokio::test]
     async fn metadata_snapshot_preserves_recovery_fields_without_assistant_history() {
         let (state, session) = metadata_test_state("metadata-filter").await;
         let now = Utc::now();
         state.messages.write().await.insert(
             session.id.clone(),
-            vec![
+            Arc::new(vec![
                 test_message("user", &session.id, MessageRole::User, "用户输入", now),
                 test_message(
                     "assistant",
@@ -5601,7 +8279,7 @@ mod tests {
                     "执行进度",
                     now,
                 ),
-            ],
+            ]),
         );
         state.session_diffs.write().await.insert(
             session.id.clone(),
@@ -5862,12 +8540,19 @@ mod tests {
         let settings_path = test_path("canonical-restart-settings");
         let runtime_path = test_path("canonical-restart-runtime");
         let metadata_path = test_path("canonical-restart-metadata");
-        let state = AppState::new_with_paths(
+        let state = AppState::new_with_paths_and_providers(
             settings_path.clone(),
             runtime_path.clone(),
             metadata_path.clone(),
+            ProviderRegistry::from_map(HashMap::new()),
         )
         .await;
+        // Leave the JSON checkpoint pending to exercise recovery after an exit
+        // immediately following the successful create response.
+        state
+            .metadata_writes
+            .worker_started
+            .store(true, Ordering::Release);
         let project = state
             .create_project(CreateProjectInput {
                 name: "Project".to_string(),
@@ -5888,9 +8573,16 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(!metadata_path.exists());
         drop(state);
 
-        let restored = AppState::new_with_paths(settings_path, runtime_path, metadata_path).await;
+        let restored = AppState::new_with_paths_and_providers(
+            settings_path,
+            runtime_path,
+            metadata_path,
+            ProviderRegistry::from_map(HashMap::new()),
+        )
+        .await;
         let session = restored.find_session(&created.id).await.unwrap();
         assert_eq!(session.id, "client-persisted-session");
         assert_eq!(session.title, "Persistent session");
@@ -5949,13 +8641,13 @@ mod tests {
             .await;
         state.messages.write().await.insert(
             session.id.clone(),
-            vec![test_message(
+            Arc::new(vec![test_message(
                 "u1",
                 &session.id,
                 MessageRole::User,
                 "hello",
                 now,
-            )],
+            )]),
         );
 
         let messages = state
@@ -6175,6 +8867,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_poll_imports_a_stable_archive_after_the_active_turn_finishes() {
+        let provider = Arc::new(TestMessageProvider::new(HashMap::new()));
+        let registry = ProviderRegistry::from_map(HashMap::from([(
+            AgentKind::Codex,
+            provider.clone() as Arc<dyn AgentProvider>,
+        )]));
+        let state = test_state_with_providers("native-poll-after-turn", registry).await;
+        let project = state
+            .create_project(CreateProjectInput {
+                name: "Native poll".into(),
+                root_path: std::env::temp_dir().to_string_lossy().into_owned(),
+            })
+            .await;
+        let session = state
+            .create_session(CreateSessionInput {
+                client_session_id: "native-poll-session".into(),
+                project_id: project.id,
+                title: Some("Native poll".into()),
+                agent: AgentKind::Codex,
+                brief_reply_mode: false,
+                approval_mode: None,
+                provider_id: None,
+                reasoning_effort: None,
+                model: None,
+            })
+            .await
+            .unwrap();
+        let command = serde_json::from_value(serde_json::json!({
+            "command_id": "local-command", "turn_id": "local-turn", "user_message_id": "local-input",
+            "content": "Local input", "input_mode": "text",
+        })).unwrap();
+        state
+            .session_domain
+            .create_turn(&session.id, &command)
+            .unwrap();
+        let archived_at = Utc::now() + chrono::TimeDelta::seconds(2);
+        provider
+            .set_messages(
+                &session.id,
+                vec![
+                    test_message(
+                        "archive-input",
+                        &session.id,
+                        MessageRole::User,
+                        "Archived input",
+                        archived_at,
+                    ),
+                    test_message(
+                        "archive-reply",
+                        &session.id,
+                        MessageRole::Assistant,
+                        "Archived reply",
+                        archived_at + chrono::TimeDelta::seconds(1),
+                    ),
+                ],
+            )
+            .await;
+        state
+            .poll_native_session(&session.id, AgentKind::Codex)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .session_domain
+                .session_state(&session.id)
+                .unwrap()
+                .unwrap()
+                .turns
+                .len(),
+            1
+        );
+
+        state
+            .session_domain
+            .project_agent_event(
+                &session.id,
+                "local-turn",
+                AgentProjection::TurnStatus {
+                    status: TurnStatus::Completed,
+                    error: None,
+                },
+            )
+            .unwrap();
+        state
+            .poll_native_session(&session.id, AgentKind::Codex)
+            .await
+            .unwrap();
+        let snapshot = state
+            .session_domain
+            .session_state(&session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.turns.len(), 2);
+        assert_eq!(snapshot.turns[1].user_message.id, "archive-input");
+    }
+
+    #[tokio::test]
     async fn domain_state_imports_provider_only_session_on_demand() {
         let provider = Arc::new(TestMessageProvider::new(HashMap::new()));
         let registry = ProviderRegistry::from_map(HashMap::from([(
@@ -6353,6 +9142,7 @@ mod tests {
             .await
             .unwrap();
         let mut command = CreateTurnCommand {
+            body_parts: None,
             command_id: "old-command".to_string(),
             turn_id: "old-turn".to_string(),
             user_message_id: "old-user".to_string(),
@@ -6726,7 +9516,7 @@ mod tests {
 
         state.messages.write().await.insert(
             session.id.clone(),
-            vec![
+            Arc::new(vec![
                 test_message(
                     "local-user",
                     &session.id,
@@ -6741,7 +9531,7 @@ mod tests {
                     "Only one assistant bubble",
                     now + chrono::TimeDelta::seconds(3),
                 ),
-            ],
+            ]),
         );
 
         let messages = state
@@ -6808,13 +9598,13 @@ mod tests {
 
         state.messages.write().await.insert(
             session.id.clone(),
-            vec![test_message(
+            Arc::new(vec![test_message(
                 "local-user",
                 &session.id,
                 MessageRole::User,
                 "continue",
                 now + chrono::TimeDelta::minutes(30),
-            )],
+            )]),
         );
 
         let messages = state
@@ -6869,23 +9659,26 @@ mod tests {
         );
         state.messages.write().await.insert(
             session.id.clone(),
-            vec![
+            Arc::new(vec![
                 test_message("local-user", &session.id, MessageRole::User, "commit", now),
                 local_assistant.clone(),
-            ],
+            ]),
         );
         provider
             .set_messages(
                 "codex-thread-1",
                 vec![
                     test_message("remote-user", "codex-thread-1", MessageRole::User, "commit", now),
-                    test_message(
-                        "remote-assistant",
-                        "codex-thread-1",
-                        MessageRole::Assistant,
-                        "I will inspect the workspace and then commit. Current branch is feat/desktop.",
-                        now + chrono::TimeDelta::seconds(3),
-                    ),
+                    ChatMessage {
+                        assistant_phase: Some(crate::models::AssistantPhase::FinalAnswer),
+                        ..test_message(
+                            "remote-assistant",
+                            "codex-thread-1",
+                            MessageRole::Assistant,
+                            "I will inspect the workspace and then commit. Current branch is feat/desktop.",
+                            now + chrono::TimeDelta::seconds(3),
+                        )
+                    },
                 ],
             )
             .await;
@@ -7316,6 +10109,8 @@ mod tests {
                     priority: 0,
                 }]),
                 acp_servers: None,
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -7415,6 +10210,7 @@ mod tests {
             .await
             .expect("session should be created");
         let assistant_message = ChatMessage {
+            assistant_phase: None,
             id: "assistant-message".to_string(),
             session_id: session.id.clone(),
             role: MessageRole::Assistant,
@@ -7437,7 +10233,7 @@ mod tests {
 
         let mut saw_complete_message = false;
         let mut saw_idle_status_after_complete_message = false;
-        for _ in 0..4 {
+        for _ in 0..16 {
             match events
                 .recv()
                 .await
@@ -7464,6 +10260,248 @@ mod tests {
         assert!(saw_idle_status_after_complete_message);
     }
 
+    fn drain_stream_snapshots(
+        events: &mut broadcast::Receiver<SequencedSessionEvent>,
+        session_id: &str,
+        message_id: &str,
+    ) -> Vec<String> {
+        let mut contents = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::MessageSnapshot(snapshot) = event.event
+                && snapshot.session_id == session_id
+                && snapshot.message_id == message_id
+            {
+                contents.push(snapshot.content);
+            }
+        }
+        contents
+    }
+
+    async fn seed_stream_session(state: &AppState, prefix: &str) -> (SessionSummary, ChatMessage) {
+        let project = state
+            .create_project(CreateProjectInput {
+                name: format!("Streaming {prefix}"),
+                root_path: std::env::temp_dir().to_string_lossy().to_string(),
+            })
+            .await;
+        let session = state
+            .create_session(CreateSessionInput {
+                client_session_id: Uuid::new_v4().to_string(),
+                project_id: project.id,
+                title: Some("Streaming".to_string()),
+                agent: AgentKind::Codex,
+                brief_reply_mode: false,
+                approval_mode: Default::default(),
+                provider_id: None,
+                reasoning_effort: None,
+                model: None,
+            })
+            .await
+            .expect("session should be created");
+        let assistant = ChatMessage {
+            assistant_phase: None,
+            id: format!("{prefix}-assistant"),
+            session_id: session.id.clone(),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            created_at: Utc::now(),
+        };
+        state.push_message(assistant.clone()).await;
+        (session, assistant)
+    }
+
+    #[tokio::test]
+    async fn streamed_assistant_snapshots_coalesce_and_keep_final_text() {
+        let state = test_state("stream-coalesce").await;
+        let (session, assistant) = seed_stream_session(&state, "coalesce").await;
+        let mut events = state.subscribe();
+
+        state
+            .emit_assistant_message_snapshot(&session.id, &assistant.id, "first")
+            .await;
+        for chunk in [
+            "first second",
+            "first second third",
+            "first second third fourth",
+        ] {
+            state
+                .emit_assistant_message_snapshot(&session.id, &assistant.id, chunk)
+                .await;
+        }
+
+        assert_eq!(
+            drain_stream_snapshots(&mut events, &session.id, &assistant.id),
+            vec!["first".to_string()],
+            "the leading chunk stays immediate and the burst coalesces behind it"
+        );
+
+        state.flush_stream_snapshot(&session.id);
+        assert_eq!(
+            drain_stream_snapshots(&mut events, &session.id, &assistant.id),
+            vec!["first second third fourth".to_string()],
+            "one flush carries the newest text exactly"
+        );
+
+        let message = state
+            .list_messages(&session.id)
+            .await
+            .expect("messages load")
+            .into_iter()
+            .find(|message| message.id == assistant.id)
+            .expect("assistant message exists");
+        assert_eq!(message.content, "first second third fourth");
+    }
+
+    #[tokio::test]
+    async fn repeated_identical_snapshots_are_not_reemitted() {
+        let state = test_state("stream-dedupe").await;
+        let (session, assistant) = seed_stream_session(&state, "dedupe").await;
+        let mut events = state.subscribe();
+
+        state
+            .emit_assistant_message_snapshot(&session.id, &assistant.id, "stable text")
+            .await;
+        state
+            .emit_assistant_message_snapshot(&session.id, &assistant.id, "stable text")
+            .await;
+        state.flush_stream_snapshot(&session.id);
+
+        assert_eq!(
+            drain_stream_snapshots(&mut events, &session.id, &assistant.id),
+            vec!["stable text".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn structural_events_flush_pending_streamed_text_first() {
+        let state = test_state("stream-ordering").await;
+        let (session, assistant) = seed_stream_session(&state, "ordering").await;
+        let mut events = state.subscribe();
+
+        state
+            .emit_assistant_message_snapshot(&session.id, &assistant.id, "partial")
+            .await;
+        state
+            .emit_assistant_message_snapshot(&session.id, &assistant.id, "partial answer")
+            .await;
+        state.emit_system_message(&session.id, "tool started").await;
+
+        let mut snapshots = Vec::new();
+        let mut created_at = None;
+        let mut index = 0;
+        while let Ok(event) = events.try_recv() {
+            match event.event {
+                SessionEvent::MessageSnapshot(snapshot)
+                    if snapshot.session_id == session.id && snapshot.message_id == assistant.id =>
+                {
+                    snapshots.push((index, snapshot.content));
+                }
+                SessionEvent::MessageCreated(message) if message.session_id == session.id => {
+                    created_at.get_or_insert(index);
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        assert_eq!(
+            snapshots
+                .iter()
+                .map(|(_, content)| content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["partial", "partial answer"],
+            "the structural boundary flushes exactly the newest pending text"
+        );
+        let (snapshot_index, content) = snapshots.last().expect("streamed snapshots are emitted");
+        assert_eq!(content, "partial answer");
+        assert!(
+            *snapshot_index < created_at.expect("activity message is published"),
+            "streamed text must stay ahead of structural messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_completion_flushes_pending_text_into_domain_turn() {
+        let state = test_state("stream-domain").await;
+        let (session, assistant) = seed_stream_session(&state, "domain").await;
+        let turn_id = Uuid::new_v4().to_string();
+        state
+            .create_domain_turn(
+                &session.id,
+                &CreateTurnCommand {
+                    body_parts: None,
+                    command_id: Uuid::new_v4().to_string(),
+                    turn_id: turn_id.clone(),
+                    user_message_id: Uuid::new_v4().to_string(),
+                    content: "question".to_string(),
+                    attachments: Vec::new(),
+                    input_mode: InputMode::Text,
+                    system_prompt: None,
+                    expected_session_version: None,
+                    provider_id: None,
+                    reasoning_effort: None,
+                    model: None,
+                },
+            )
+            .await
+            .expect("turn should be created");
+
+        DOMAIN_TURN_ID
+            .scope(turn_id, async {
+                state
+                    .emit_assistant_message_snapshot(&session.id, &assistant.id, "draft")
+                    .await;
+                state
+                    .emit_assistant_message_snapshot(&session.id, &assistant.id, "draft answer")
+                    .await;
+                state
+                    .finish_assistant_message(&session.id, &assistant.id)
+                    .await
+                    .expect("assistant message should finish");
+            })
+            .await;
+
+        let snapshot = state
+            .domain_session_state(&session.id)
+            .await
+            .expect("domain state loads")
+            .expect("session exists");
+        let message = snapshot.turns[0]
+            .segments
+            .iter()
+            .filter_map(|segment| segment.message.as_ref())
+            .find(|message| message.id == assistant.id)
+            .expect("streamed message is projected");
+        assert_eq!(message.content, "draft answer");
+        assert_eq!(message.state, EntityState::Completed);
+        assert_eq!(snapshot.turns[0].status, TurnStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn background_flusher_emits_coalesced_text_after_interval() {
+        let state = Arc::new(test_state("stream-flusher").await);
+        state.start_stream_snapshot_flusher();
+        let (session, assistant) = seed_stream_session(&state, "flusher").await;
+        let mut events = state.subscribe();
+
+        state
+            .emit_assistant_message_snapshot(&session.id, &assistant.id, "alpha")
+            .await;
+        state
+            .emit_assistant_message_snapshot(&session.id, &assistant.id, "alpha beta")
+            .await;
+        assert_eq!(
+            drain_stream_snapshots(&mut events, &session.id, &assistant.id),
+            vec!["alpha".to_string()]
+        );
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            drain_stream_snapshots(&mut events, &session.id, &assistant.id),
+            vec!["alpha beta".to_string()],
+            "the timed flusher drains text even when no provider event follows"
+        );
+    }
+
     #[tokio::test]
     async fn completed_assistant_unread_state_stays_in_sync_with_domain_read_state() {
         let state = test_state("unread-domain-sync").await;
@@ -7488,6 +10526,7 @@ mod tests {
             .await
             .unwrap();
         let assistant = ChatMessage {
+            assistant_phase: None,
             id: "assistant-unread".to_string(),
             session_id: session.id.clone(),
             role: MessageRole::Assistant,
@@ -7499,6 +10538,7 @@ mod tests {
             .create_domain_turn(
                 &session.id,
                 &CreateTurnCommand {
+                    body_parts: None,
                     command_id: Uuid::new_v4().to_string(),
                     turn_id: turn_id.clone(),
                     user_message_id: Uuid::new_v4().to_string(),
@@ -7556,6 +10596,9 @@ mod tests {
             app_version: None,
             fcm_token: token.map(str::to_string),
             mi_push_reg_id: None,
+            disabled_notifications: Vec::new(),
+            notification_sound_mode: None,
+            bridge_target: None,
         };
         state
             .register_push_device("old-client", registration(Some("token-a")))
@@ -7563,13 +10606,22 @@ mod tests {
         state
             .register_push_device("other-device", registration(Some("token-b")))
             .await;
-        state
-            .register_push_device("new-client", registration(Some("token-a")))
-            .await;
+        let mut updated = registration(Some("token-a"));
+        updated.disabled_notifications = vec!["approval".to_string(), "unknown".to_string()];
+        updated.notification_sound_mode = Some("muted".to_string());
+        let bridge_target = "ab".repeat(32);
+        updated.bridge_target = Some(bridge_target.clone());
+        state.register_push_device("new-client", updated).await;
         let devices = state.devices.read().await;
         assert!(!devices.contains_key("old-client"));
-        assert!(devices.contains_key("new-client"));
-        assert!(devices.contains_key("other-device"));
+        assert_eq!(devices["new-client"].disabled_notifications, ["approval"]);
+        assert_eq!(
+            devices["new-client"].notification_sound_mode.as_deref(),
+            Some("muted")
+        );
+        assert_eq!(devices["new-client"].bridge_target, Some(bridge_target));
+        assert!(devices["other-device"].bridge_target.is_none());
+        assert!(devices["other-device"].disabled_notifications.is_empty());
     }
 
     #[tokio::test]
@@ -7627,11 +10679,25 @@ mod tests {
 
         request.resolvable = true;
         state.raise_approval(&session.id, request.clone()).await;
+        let (accepted, declined) = tokio::join!(
+            state.submit_approval(&session.id, &request.request_id, ApprovalChoice::Accept),
+            state.submit_approval(&session.id, &request.request_id, ApprovalChoice::Decline),
+        );
+        assert_ne!(accepted.is_ok(), declined.is_ok());
+        let applied = approval_rx.try_recv().unwrap();
+        assert_eq!(
+            applied,
+            if accepted.is_ok() {
+                ApprovalChoice::Accept
+            } else {
+                ApprovalChoice::Decline
+            }
+        );
         state
-            .submit_approval(&session.id, &request.request_id, ApprovalChoice::Accept)
+            .submit_approval(&session.id, &request.request_id, applied)
             .await
             .unwrap();
-        assert!(matches!(approval_rx.try_recv(), Ok(ApprovalChoice::Accept)));
+        assert!(approval_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -7745,6 +10811,7 @@ mod tests {
             .set_provider_session_ref(&session.id, Some("codex-thread-1".to_string()))
             .await;
         let assistant_message = ChatMessage {
+            assistant_phase: None,
             id: "local-assistant".to_string(),
             session_id: session.id.clone(),
             role: MessageRole::Assistant,
@@ -7831,6 +10898,7 @@ mod tests {
             .set_provider_session_ref(&session.id, Some("codex-thread-1".to_string()))
             .await;
         let assistant_message = ChatMessage {
+            assistant_phase: None,
             id: "local-assistant".to_string(),
             session_id: session.id.clone(),
             role: MessageRole::Assistant,
@@ -7887,6 +10955,123 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].content, "first update");
         assert_eq!(messages[1].content, "final answer");
+    }
+
+    #[test]
+    fn assistant_aggregate_only_accepts_its_final_block() {
+        let now = Utc::now();
+        let message = |id: &str, content: &str| ChatMessage {
+            assistant_phase: None,
+            id: id.to_string(),
+            session_id: "session-1".to_string(),
+            role: MessageRole::Assistant,
+            content: content.to_string(),
+            created_at: now,
+        };
+        let aggregate = message("local", "progress update\n\n---\n\nfinal answer");
+        let progress = message("progress", "progress update");
+        let final_block = message("final", "final answer");
+        assert!(!AppState::is_final_assistant_candidate(
+            &aggregate, &progress
+        ));
+        assert!(AppState::is_final_assistant_candidate(
+            &aggregate,
+            &final_block
+        ));
+        assert!(!AppState::is_assistant_message_final_block(
+            &aggregate, &progress
+        ));
+        assert!(AppState::is_assistant_message_final_block(
+            &aggregate,
+            &final_block
+        ));
+    }
+
+    #[tokio::test]
+    async fn finish_assistant_message_keeps_aggregate_when_provider_snapshot_ends_mid_progress() {
+        let now = Utc::now();
+        let provider = Arc::new(TestMessageProvider::new(HashMap::new()));
+        let registry = ProviderRegistry::from_map(HashMap::from([(
+            AgentKind::Codex,
+            provider.clone() as Arc<dyn AgentProvider>,
+        )]));
+        let state = test_state_with_providers("finish-provider-stale-snapshot", registry).await;
+        let project = state
+            .create_project(CreateProjectInput {
+                name: "Project".to_string(),
+                root_path: std::env::temp_dir().to_string_lossy().to_string(),
+            })
+            .await;
+        let session = state
+            .create_session(CreateSessionInput {
+                client_session_id: Uuid::new_v4().to_string(),
+                project_id: project.id,
+                title: Some("Session".to_string()),
+                agent: AgentKind::Codex,
+                brief_reply_mode: false,
+                approval_mode: Default::default(),
+                provider_id: None,
+                reasoning_effort: None,
+                model: None,
+            })
+            .await
+            .expect("session should be created");
+        state
+            .set_provider_session_ref(&session.id, Some("codex-thread-1".to_string()))
+            .await;
+        let aggregate = "first update\n\n---\n\nsecond update\n\n---\n\nfinal answer";
+        let assistant_message = ChatMessage {
+            assistant_phase: None,
+            id: "local-assistant".to_string(),
+            session_id: session.id.clone(),
+            role: MessageRole::Assistant,
+            content: aggregate.to_string(),
+            created_at: now,
+        };
+        state.push_message(assistant_message.clone()).await;
+        // The provider snapshot lags behind the live stream and stops at a
+        // progress message that already appears inside the aggregate.
+        provider
+            .set_messages(
+                "codex-thread-1",
+                vec![
+                    test_message(
+                        "provider-assistant-1",
+                        "codex-thread-1",
+                        MessageRole::Assistant,
+                        "first update",
+                        now + chrono::TimeDelta::seconds(1),
+                    ),
+                    test_message(
+                        "provider-assistant-2",
+                        "codex-thread-1",
+                        MessageRole::Assistant,
+                        "second update",
+                        now + chrono::TimeDelta::seconds(2),
+                    ),
+                ],
+            )
+            .await;
+        let mut events = state.subscribe();
+
+        state
+            .finish_assistant_message(&session.id, &assistant_message.id)
+            .await
+            .expect("assistant message should finish");
+
+        let final_message = loop {
+            if let SessionEvent::MessageCreated(message) = events
+                .recv()
+                .await
+                .expect("event should be broadcast")
+                .event
+            {
+                if message.role == MessageRole::Assistant {
+                    break message;
+                }
+            }
+        };
+        assert_eq!(final_message.content, aggregate);
     }
 
     #[tokio::test]
@@ -8388,13 +11573,13 @@ mod tests {
             .await;
         state.messages.write().await.insert(
             session.id.clone(),
-            vec![test_message(
+            Arc::new(vec![test_message(
                 "a1",
                 &session.id,
                 MessageRole::Assistant,
                 "latest",
                 now,
-            )],
+            )]),
         );
 
         let cancelled = state
@@ -8488,6 +11673,8 @@ mod tests {
                     },
                 ]),
                 acp_servers: None,
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -8547,6 +11734,8 @@ mod tests {
                     },
                 ]),
                 acp_servers: None,
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
             })
             .await
             .expect("settings update should succeed");
@@ -8649,6 +11838,7 @@ mod tests {
             .create_domain_turn(
                 &session.id,
                 &CreateTurnCommand {
+                    body_parts: None,
                     command_id: Uuid::new_v4().to_string(),
                     turn_id: turn_id.clone(),
                     user_message_id: Uuid::new_v4().to_string(),
@@ -8740,6 +11930,7 @@ mod tests {
             .await
             .expect("session should be created");
         let command = CreateTurnCommand {
+            body_parts: None,
             command_id: Uuid::new_v4().to_string(),
             turn_id: Uuid::new_v4().to_string(),
             user_message_id: Uuid::new_v4().to_string(),
@@ -8815,3 +12006,7 @@ mod tests {
         assert!(!state.turn_in_flight_for_test(&session.id).await);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "session_recovery_tests.rs"]
+mod session_recovery_tests;
