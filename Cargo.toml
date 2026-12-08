@@ -16,6 +16,7 @@ clap = { version = "4", features = ["derive"] }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
 base64 = "0.22"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
 dotenvy = "0.15"
 futures-util = "0.3"
@@ -39,5 +40,6 @@ url = "2"
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower-http = { version = "0.6", features = ["cors"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
 agent-client-protocol = { version = "1.2.0", features = ["unstable_elicitation"] }
 pi_agent_rust = { git = "https://github.com/omni-stream-ai/pi_agent_rust", rev = "95b233f27ff2b8b62cf9642b90a60d11632a1560", default-features = false, features = ["sqlite-sessions"] }

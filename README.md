@@ -436,6 +436,20 @@ If `--path` is omitted, the command validates the resolved default settings path
 The production server startup path now uses the same strict settings parsing and validation rules,
 so invalid settings fail fast instead of silently falling back to defaults.
 
+### Settings Encryption
+
+Model provider API keys, AI approval keys, and ACP tokens/headers/env values
+are encrypted at rest with XChaCha20-Poly1305. The master key lives next to the
+settings file (`~/.omni-code/settings.secrets.key` by default) with `0600`
+permissions. Set `OMNI_CODE_SECRET_KEY` to a base64-encoded 32-byte key to
+supply the key from the environment instead.
+
+Plaintext secrets are migrated automatically when the Bridge loads the
+settings file. If encrypted settings are found without their master key, startup
+fails rather than generating a new key and losing the saved secrets. Back up
+the master key together with `settings.json`. Transport security still comes
+from HTTP/HTTPS; use HTTPS when credentials must be protected in transit.
+
 ### Session Trace
 
 Inspect the last few agent command/response pairs from a local Codex or Claude transcript:

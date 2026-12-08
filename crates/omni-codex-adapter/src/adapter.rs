@@ -142,7 +142,7 @@ pub(crate) async fn doctor() -> Result<(bool, Value)> {
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    match AppServer::spawn(&cwd, tx) {
+    match AppServer::spawn(&cwd, None, tx) {
         Ok(mut app) => {
             let mut deferred = VecDeque::new();
             let init = call_app(
@@ -272,14 +272,55 @@ impl Drop for AppServer {
 }
 
 impl AppServer {
-    fn spawn(cwd: &Path, tx: mpsc::UnboundedSender<Inbound>) -> Result<Self> {
-        let mut child = Command::new(codex_binary_path())
+    fn spawn(
+        cwd: &Path,
+        provider: Option<&ProviderConfig>,
+        tx: mpsc::UnboundedSender<Inbound>,
+    ) -> Result<Self> {
+        let mut command = Command::new(codex_binary_path());
+        command
             .args(["app-server", "--listen", "stdio://"])
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        if let Some(provider) = provider {
+            let quoted = |value: &str| {
+                serde_json::to_string(value).expect("provider value serializes")
+            };
+            let name = &provider.name;
+            let quoted_name = quoted(name);
+            command.args(["-c", &format!("model_provider={quoted_name}")]);
+            command.args([
+                "-c",
+                &format!("model_providers.{name}.name={quoted_name}"),
+            ]);
+            if !provider.base_url.is_empty() {
+                command.args([
+                    "-c",
+                    &format!(
+                        "model_providers.{name}.base_url={}",
+                        quoted(&provider.base_url)
+                    ),
+                ]);
+            }
+            command.args([
+                "-c",
+                &format!("model_providers.{name}.requires_openai_auth=false"),
+            ]);
+            if !provider.api_key.is_empty() {
+                command.env("OMNI_CODEX_PROVIDER_KEY", &provider.api_key);
+                command.args([
+                    "-c",
+                    &format!(
+                        "model_providers.{name}.env_key={}",
+                        quoted("OMNI_CODEX_PROVIDER_KEY")
+                    ),
+                ]);
+            }
+        }
+        let mut child = command
             .spawn()
             .context("failed to spawn `codex app-server`")?;
         let stdin = child.stdin.take().context("codex stdin unavailable")?;
@@ -409,6 +450,56 @@ struct Session {
     mode: Option<String>,
 }
 
+/// Bridge-resolved model provider for a session. The app-server keeps the
+/// user's CODEX_HOME, so the provider is supplied as `-c` overrides instead of
+/// relying on the default `model_provider` in the user's Codex config.
+struct ProviderConfig {
+    name: String,
+    base_url: String,
+    api_key: String,
+}
+
+impl ProviderConfig {
+    fn from_params(params: &Value) -> Option<Self> {
+        let provider = params.get("provider")?;
+        let name = provider.get("name").and_then(Value::as_str)?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        Some(Self {
+            name: codex_provider_key(name),
+            base_url: provider
+                .get("base_url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            api_key: provider
+                .get("api_key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+}
+
+fn codex_provider_key(name: &str) -> String {
+    let key: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if key.is_empty() {
+        "omni-bridge".to_string()
+    } else {
+        key
+    }
+}
+
 struct Turn {
     id: String,
 }
@@ -433,6 +524,7 @@ struct Adapter {
     inbound_tx: mpsc::UnboundedSender<Inbound>,
     app: Option<AppServer>,
     session: Option<Session>,
+    provider: Option<ProviderConfig>,
     turn: Option<Turn>,
     approvals: HashMap<String, PendingApproval>,
     approval_by_client_request: HashMap<u64, String>,
@@ -462,6 +554,7 @@ impl Adapter {
             inbound_tx,
             app: None,
             session: None,
+            provider: None,
             turn: None,
             approvals: HashMap::new(),
             approval_by_client_request: HashMap::new(),
@@ -866,7 +959,7 @@ impl Adapter {
         if self.app.is_some() {
             return Ok(());
         }
-        let mut app = AppServer::spawn(cwd, self.inbound_tx.clone())?;
+        let mut app = AppServer::spawn(cwd, self.provider.as_ref(), self.inbound_tx.clone())?;
         call_app(
             &mut app,
             rx,
@@ -917,12 +1010,15 @@ impl Adapter {
             .map(str::to_owned);
         let approval_policy =
             approval_policy_for(params.get("approval_policy").and_then(Value::as_str)).to_string();
+        let provider = ProviderConfig::from_params(&params);
+        let provider_name = provider.as_ref().map(|provider| provider.name.clone());
         let sandbox = params
             .get("sandbox")
             .and_then(Value::as_str)
             .unwrap_or("workspace-write")
             .to_string();
         tokio::fs::create_dir_all(&cwd).await.ok();
+        self.provider = provider;
         self.ensure_app(&cwd, rx, deferred).await?;
         let app = self.app.as_mut().context("codex app-server missing")?;
         let mode = params
@@ -944,6 +1040,9 @@ impl Adapter {
         }
         if let Some(effort) = &reasoning_effort {
             request["effort"] = json!(effort);
+        }
+        if let Some(provider_name) = &provider_name {
+            request["modelProvider"] = json!(provider_name);
         }
         let result = call_app(app, rx, deferred, "thread/start", request, APP_CALL_TIMEOUT).await?;
         let native_id = result
@@ -1017,12 +1116,15 @@ impl Adapter {
             .map(str::to_owned);
         let approval_policy =
             approval_policy_for(params.get("approval_policy").and_then(Value::as_str)).to_string();
+        let provider = ProviderConfig::from_params(&params);
+        let provider_name = provider.as_ref().map(|provider| provider.name.clone());
         let sandbox = params
             .get("sandbox")
             .and_then(Value::as_str)
             .unwrap_or("workspace-write")
             .to_string();
         tokio::fs::create_dir_all(&cwd).await.ok();
+        self.provider = provider;
         self.ensure_app(&cwd, rx, deferred).await?;
         let app = self.app.as_mut().context("codex app-server missing")?;
         let mut request = json!({
@@ -1041,7 +1143,10 @@ impl Adapter {
         if let Some(effort) = &reasoning_effort {
             request["effort"] = json!(effort);
         }
-        match call_app(
+        if let Some(provider_name) = &provider_name {
+            request["modelProvider"] = json!(provider_name);
+        }
+        let resumed = call_app(
             app,
             rx,
             deferred,
@@ -1049,8 +1154,37 @@ impl Adapter {
             request,
             APP_CALL_TIMEOUT,
         )
-        .await
-        {
+        .await;
+        let resumed = match resumed {
+            // Codex refuses to resume a thread under a different model provider.
+            // Forking keeps the conversation history while creating a new thread
+            // that is allowed to use the provider selected for this session.
+            Err(error)
+                if provider_name.is_some() && error.to_string().contains("model provider") =>
+            {
+                let mut fork = json!({
+                    "threadId": native_id,
+                    "ephemeral": false,
+                    "excludeTurns": false,
+                    "cwd": cwd,
+                    "approvalPolicy": approval_policy.clone(),
+                    "approvalsReviewer": "user",
+                    "sandbox": sandbox,
+                });
+                if let Some(instructions) = &instructions {
+                    fork["developerInstructions"] = json!(instructions);
+                }
+                if let Some(model) = &model {
+                    fork["model"] = json!(model);
+                }
+                if let Some(provider_name) = &provider_name {
+                    fork["modelProvider"] = json!(provider_name);
+                }
+                call_app(app, rx, deferred, "thread/fork", fork, APP_CALL_TIMEOUT).await
+            }
+            other => other,
+        };
+        match resumed {
             Ok(result) => {
                 let resolved = result
                     .pointer("/thread/id")

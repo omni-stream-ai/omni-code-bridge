@@ -3,12 +3,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as BASE64, STANDARD_NO_PAD as BASE64_NO_PAD},
+};
+use chacha20poly1305::{
+    Key, KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Generate, Payload},
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
+use zeroize::Zeroizing;
 
-use crate::models::{AcpServerConfig, ModelProviderConfig};
+use crate::models::{AcpServerConfig, HeaderKeyValue, ModelProviderConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiApprovalSettings {
@@ -129,6 +139,7 @@ pub struct BridgeSettingsInput {
 pub struct BridgeSettingsStore {
     path: PathBuf,
     settings: RwLock<BridgeSettings>,
+    load_error: Option<String>,
 }
 
 impl Default for AiApprovalSettings {
@@ -168,31 +179,50 @@ impl Default for BridgeSettings {
 impl BridgeSettingsStore {
     #[allow(dead_code)]
     pub async fn load_from_path(path: PathBuf) -> Self {
-        let settings = match tokio::fs::read_to_string(&path).await {
-            Ok(body) => match serde_json::from_str::<BridgeSettings>(&body) {
-                Ok(settings) => settings,
+        let (settings, needs_migration, load_error) =
+            match load_settings_with_migration_state(&path).await {
+                Ok(Some((settings, needs_migration))) => (settings, needs_migration, None),
+                Ok(None) => (BridgeSettings::default(), false, None),
                 Err(error) => {
                     eprintln!(
-                        "failed to parse bridge settings at {}: {error}",
+                        "failed to load bridge settings at {}: {error}",
                         path.display()
                     );
-                    BridgeSettings::default()
+                    (BridgeSettings::default(), false, Some(error.to_string()))
                 }
-            },
-            Err(_) => BridgeSettings::default(),
-        };
+            };
+        if needs_migration {
+            if let Err(error) = write_settings(&path, &settings).await {
+                eprintln!(
+                    "failed to encrypt bridge settings at {}: {error}",
+                    path.display()
+                );
+            }
+        }
         Self {
             path,
             settings: RwLock::new(settings),
+            load_error,
         }
     }
 
     pub async fn load_from_path_strict(path: PathBuf) -> Result<Self> {
-        let settings = load_settings_from_path(&path).await?.unwrap_or_default();
+        let (settings, needs_migration) = load_settings_with_migration_state(&path)
+            .await?
+            .unwrap_or_default();
+        if needs_migration {
+            write_settings(&path, &settings).await.with_context(|| {
+                format!(
+                    "failed to encrypt plaintext bridge settings at {}",
+                    path.display()
+                )
+            })?;
+        }
         validate_bridge_settings(&settings).map_err(anyhow::Error::msg)?;
         Ok(Self {
             path,
             settings: RwLock::new(settings),
+            load_error: None,
         })
     }
 
@@ -208,6 +238,7 @@ impl BridgeSettingsStore {
     where
         F: FnOnce(&mut BridgeSettings),
     {
+        self.ensure_writable()?;
         let mut settings = self.settings.write().await;
         let mut next = settings.clone();
         update(&mut next);
@@ -220,6 +251,7 @@ impl BridgeSettingsStore {
     where
         F: FnOnce(&mut BridgeSettings) -> Result<()>,
     {
+        self.ensure_writable()?;
         let mut settings = self.settings.write().await;
         let mut next = settings.clone();
         update(&mut next)?;
@@ -227,16 +259,314 @@ impl BridgeSettingsStore {
         *settings = next;
         Ok(settings.clone())
     }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if let Some(error) = &self.load_error {
+            return Err(anyhow!(
+                "refusing to overwrite bridge settings that failed to load: {error}"
+            ));
+        }
+        Ok(())
+    }
 }
 
-async fn write_settings(path: &PathBuf, settings: &BridgeSettings) -> Result<()> {
+const SECRET_PREFIX: &str = "enc:v1:";
+const SECRET_KEY_ENV: &str = "OMNI_CODE_SECRET_KEY";
+
+/// The master key lives next to the settings file so custom settings paths and
+/// isolated test homes keep their own key. `settings.json` therefore uses
+/// `settings.secrets.key`.
+fn secret_key_path(settings_path: &Path) -> PathBuf {
+    settings_path.with_extension("secrets.key")
+}
+
+struct SecretCipher {
+    cipher: XChaCha20Poly1305,
+}
+
+impl SecretCipher {
+    fn new(key_bytes: &[u8]) -> Result<Self> {
+        let key = Key::try_from(key_bytes)
+            .map_err(|_| anyhow!("Bridge secret key must be exactly 32 bytes"))?;
+        Ok(Self {
+            cipher: XChaCha20Poly1305::new(&key),
+        })
+    }
+
+    fn encrypt(&self, aad: &str, value: &str) -> Result<String> {
+        if value.is_empty() || value.starts_with(SECRET_PREFIX) {
+            return Ok(value.to_string());
+        }
+        let nonce = XNonce::generate();
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: value.as_bytes(),
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow!("failed to encrypt Bridge secret at {aad}"))?;
+        Ok(format!(
+            "{SECRET_PREFIX}{}:{}",
+            BASE64.encode(nonce.as_slice()),
+            BASE64.encode(ciphertext)
+        ))
+    }
+
+    fn decrypt(&self, aad: &str, value: &str) -> Result<String> {
+        if value.is_empty() {
+            return Ok(String::new());
+        }
+        let Some(encoded) = value.strip_prefix(SECRET_PREFIX) else {
+            return Ok(value.to_string());
+        };
+        let malformed = || anyhow!("malformed encrypted Bridge secret at {aad}");
+        let (nonce, ciphertext) = encoded.split_once(':').ok_or_else(malformed)?;
+        let nonce = BASE64.decode(nonce).map_err(|_| malformed())?;
+        let nonce = XNonce::try_from(nonce.as_slice()).map_err(|_| malformed())?;
+        let ciphertext = BASE64.decode(ciphertext).map_err(|_| malformed())?;
+        let plaintext = self
+            .cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext.as_slice(),
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| {
+                anyhow!(
+                    "failed to decrypt Bridge secret at {aad}; the master key does not match or the settings file was modified"
+                )
+            })?;
+        String::from_utf8(plaintext).context("decrypted Bridge secret was not valid UTF-8")
+    }
+}
+
+fn secret_key_from_text(text: &str, source: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("{source} is empty");
+    }
+    let bytes = BASE64
+        .decode(text)
+        .or_else(|_| BASE64_NO_PAD.decode(text))
+        .map_err(|_| anyhow!("{source} must be a base64 encoded 32-byte key"))?;
+    if bytes.len() != 32 {
+        bail!("{source} must decode to 32 bytes, found {}", bytes.len());
+    }
+    Ok(Zeroizing::new(bytes))
+}
+
+fn secret_key_from_file_bytes(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    if raw.len() == 32 {
+        return Ok(Zeroizing::new(raw.to_vec()));
+    }
+    let text = std::str::from_utf8(raw).context("Bridge secret key file is not valid UTF-8")?;
+    secret_key_from_text(text, "Bridge secret key")
+}
+
+fn secret_key_from_env() -> Result<Option<Zeroizing<Vec<u8>>>> {
+    match std::env::var(SECRET_KEY_ENV) {
+        Ok(value) => Ok(Some(secret_key_from_text(&value, SECRET_KEY_ENV)?)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{SECRET_KEY_ENV} is not valid Unicode")
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn tighten_secret_key_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(metadata) = tokio::fs::metadata(path).await else {
+        return;
+    };
+    if metadata.permissions().mode() & 0o077 == 0 {
+        return;
+    }
+    let mut permissions = metadata.permissions();
+    permissions.set_mode(0o600);
+    let _ = tokio::fs::set_permissions(path, permissions).await;
+}
+
+async fn read_secret_key_file(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    match tokio::fs::read(path).await {
+        Ok(raw) => {
+            #[cfg(unix)]
+            tighten_secret_key_permissions(path).await;
+            Ok(Some(secret_key_from_file_bytes(&raw)?))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to read Bridge secret key: {}", path.display())),
+    }
+}
+
+async fn load_secret_key(settings_path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if let Some(key) = secret_key_from_env()? {
+        return Ok(Some(key));
+    }
+    read_secret_key_file(&secret_key_path(settings_path)).await
+}
+
+async fn create_secret_key_file(path: &Path, key: &[u8]) -> Result<bool> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await.with_context(|| {
+            format!(
+                "failed to create secret key directory: {}",
+                parent.display()
+            )
+        })?;
+    }
+    let body = BASE64.encode(key);
+    let result = async {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(path).await?;
+        file.write_all(body.as_bytes()).await?;
+        file.sync_all().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to write Bridge secret key: {}", path.display())),
+    }
+}
+
+async fn load_or_create_secret_key(settings_path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    if let Some(key) = load_secret_key(settings_path).await? {
+        return Ok(key);
+    }
+    let key = Key::generate();
+    let path = secret_key_path(settings_path);
+    if create_secret_key_file(&path, key.as_slice()).await? {
+        return Ok(Zeroizing::new(key.as_slice().to_vec()));
+    }
+    // Another process won the race to create the key; use the key that landed
+    // on disk instead of overwriting it.
+    load_secret_key(settings_path)
+        .await?
+        .ok_or_else(|| anyhow!("failed to create Bridge secret key: {}", path.display()))
+}
+
+fn apply_secret_fields(
+    data: &mut Value,
+    transform: &mut dyn FnMut(&mut String, &str) -> Result<()>,
+) -> Result<()> {
+    if let Some(fields) = data.get_mut("ai_approval").and_then(Value::as_object_mut) {
+        if let Some(Value::String(value)) = fields.get_mut("api_key") {
+            transform(value, "ai_approval.api_key")?;
+        }
+    }
+    if let Some(providers) = data
+        .get_mut("model_providers")
+        .and_then(Value::as_array_mut)
+    {
+        for provider in providers {
+            let Some(fields) = provider.as_object_mut() else {
+                continue;
+            };
+            let id = fields
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let Some(Value::String(value)) = fields.get_mut("api_key") {
+                transform(value, &format!("model_providers.{id}.api_key"))?;
+            }
+        }
+    }
+    if let Some(servers) = data.get_mut("acp_servers").and_then(Value::as_array_mut) {
+        for server in servers {
+            let Some(fields) = server.as_object_mut() else {
+                continue;
+            };
+            let id = fields
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let Some(Value::String(value)) = fields.get_mut("auth_token") {
+                transform(value, &format!("acp_servers.{id}.auth_token"))?;
+            }
+            for field in ["headers", "env"] {
+                let Some(items) = fields.get_mut(field).and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                for item in items {
+                    let Some(item) = item.as_object_mut() else {
+                        continue;
+                    };
+                    let key = item
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Some(Value::String(value)) = item.get_mut("value") {
+                        transform(value, &format!("acp_servers.{id}.{field}.{key}.value"))?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(plugins) = data
+        .get_mut("agent_runtime_plugins")
+        .and_then(Value::as_object_mut)
+    {
+        for (id, plugin) in plugins.iter_mut() {
+            let Some(fields) = plugin.get_mut("acp").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if let Some(Value::String(value)) = fields.get_mut("auth_token") {
+                transform(value, &format!("agent_runtime_plugins.{id}.acp.auth_token"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_secret_fields(data: &mut Value) -> (bool, bool) {
+    let mut has_plaintext = false;
+    let mut has_encrypted = false;
+    let _ = apply_secret_fields(data, &mut |value, _aad| {
+        if value.is_empty() {
+            return Ok(());
+        }
+        if value.starts_with(SECRET_PREFIX) {
+            has_encrypted = true;
+        } else {
+            has_plaintext = true;
+        }
+        Ok(())
+    });
+    (has_plaintext, has_encrypted)
+}
+
+async fn write_settings(path: &Path, settings: &BridgeSettings) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.with_context(|| {
             format!("failed to create settings directory: {}", parent.display())
         })?;
     }
-    let body =
-        serde_json::to_string_pretty(settings).context("failed to encode bridge settings")?;
+    let mut data = serde_json::to_value(settings).context("failed to encode bridge settings")?;
+    let (has_plaintext, _) = scan_secret_fields(&mut data);
+    if has_plaintext {
+        let key = load_or_create_secret_key(path).await?;
+        let cipher = SecretCipher::new(&key)?;
+        apply_secret_fields(&mut data, &mut |value, aad| {
+            *value = cipher.encrypt(aad, value)?;
+            Ok(())
+        })?;
+    }
+    let body = serde_json::to_string_pretty(&data).context("failed to encode bridge settings")?;
     // Readers in another process must see either the previous document or the
     // complete replacement. A failed save must leave the old file intact.
     let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
@@ -246,6 +576,14 @@ async fn write_settings(path: &PathBuf, settings: &BridgeSettings) -> Result<()>
         #[cfg(unix)]
         options.mode(0o600);
         let mut file = options.open(&temporary).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = file.metadata().await?.permissions();
+            permissions.set_mode(0o600);
+            file.set_permissions(permissions).await?;
+        }
+        #[cfg(not(unix))]
         if let Ok(metadata) = tokio::fs::metadata(path).await {
             file.set_permissions(metadata.permissions()).await?;
         }
@@ -262,6 +600,15 @@ async fn write_settings(path: &PathBuf, settings: &BridgeSettings) -> Result<()>
 }
 
 pub async fn load_settings_from_path(path: &Path) -> Result<Option<BridgeSettings>> {
+    Ok(load_settings_with_migration_state(path)
+        .await?
+        .map(|(settings, _needs_migration)| settings))
+}
+
+/// Load settings without rewriting plaintext fixtures. `BridgeSettingsStore`
+/// calls this and rewrites the file when `needs_migration` is set, so checked-in
+/// example files and CLI validation never create key material as a side effect.
+async fn load_settings_with_migration_state(path: &Path) -> Result<Option<(BridgeSettings, bool)>> {
     let body = match tokio::fs::read_to_string(path).await {
         Ok(body) => body,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -270,9 +617,28 @@ pub async fn load_settings_from_path(path: &Path) -> Result<Option<BridgeSetting
                 .with_context(|| format!("failed to read bridge settings: {}", path.display()));
         }
     };
-    serde_json::from_str::<BridgeSettings>(&body)
-        .map(Some)
-        .with_context(|| format!("failed to parse bridge settings at {}", path.display()))
+    let mut data: Value = serde_json::from_str(&body)
+        .with_context(|| format!("failed to parse bridge settings at {}", path.display()))?;
+    let (has_plaintext, has_encrypted) = scan_secret_fields(&mut data);
+    if has_encrypted {
+        let key = load_secret_key(path).await?.ok_or_else(|| {
+            anyhow!(
+                "Bridge settings at {} contain encrypted secrets but the master key is missing; restore {} or set {}",
+                path.display(),
+                secret_key_path(path).display(),
+                SECRET_KEY_ENV
+            )
+        })?;
+        let cipher = SecretCipher::new(&key)?;
+        apply_secret_fields(&mut data, &mut |value, aad| {
+            *value = cipher.decrypt(aad, value)?;
+            Ok(())
+        })
+        .with_context(|| format!("failed to decrypt bridge settings at {}", path.display()))?;
+    }
+    let settings = serde_json::from_value::<BridgeSettings>(data)
+        .with_context(|| format!("failed to parse bridge settings at {}", path.display()))?;
+    Ok(Some((settings, has_plaintext)))
 }
 
 pub fn validate_bridge_settings(settings: &BridgeSettings) -> Result<(), String> {
@@ -397,6 +763,101 @@ pub fn validate_model_provider_update(
         }
     }
     Ok(())
+}
+
+pub(crate) fn merge_redacted_ai_approval_key(
+    incoming: &mut AiApprovalSettings,
+    previous: &AiApprovalSettings,
+    providers: &[ModelProviderConfig],
+) {
+    if !incoming.api_key.trim().is_empty() {
+        return;
+    }
+    let incoming_url = normalized_url(&incoming.base_url);
+    if incoming_url.is_empty() {
+        return;
+    }
+    if let Some(provider) = providers
+        .iter()
+        .find(|provider| {
+            normalized_url(&provider.base_url) == incoming_url && !provider.api_key.is_empty()
+        })
+        .or_else(|| {
+            providers
+                .iter()
+                .find(|provider| normalized_url(&provider.base_url) == incoming_url)
+        })
+    {
+        incoming.api_key = provider.api_key.clone();
+        return;
+    }
+    if incoming_url == normalized_url(&previous.base_url) && !previous.api_key.is_empty() {
+        incoming.api_key = previous.api_key.clone();
+    }
+}
+
+pub(crate) fn merge_redacted_model_provider_keys(
+    incoming: &mut [ModelProviderConfig],
+    previous: &[ModelProviderConfig],
+) {
+    for provider in incoming {
+        if !provider.api_key.trim().is_empty() {
+            continue;
+        }
+        let Some(saved) = previous.iter().find(|saved| saved.id == provider.id) else {
+            continue;
+        };
+        if normalized_url(&saved.base_url) == normalized_url(&provider.base_url) {
+            provider.api_key = saved.api_key.clone();
+        }
+    }
+}
+
+pub(crate) fn merge_redacted_acp_server_secrets(
+    incoming: &mut [AcpServerConfig],
+    previous: &[AcpServerConfig],
+) {
+    for server in incoming {
+        let Some(saved) = previous.iter().find(|saved| saved.id == server.id) else {
+            continue;
+        };
+        if !same_acp_server_identity(saved, server) {
+            continue;
+        }
+        if server.auth_token.trim().is_empty() {
+            server.auth_token = saved.auth_token.clone();
+        }
+        merge_header_values(&mut server.headers, &saved.headers);
+        merge_header_values(&mut server.env, &saved.env);
+    }
+}
+
+fn merge_header_values(incoming: &mut [HeaderKeyValue], previous: &[HeaderKeyValue]) {
+    for item in incoming {
+        if !item.value.trim().is_empty() {
+            continue;
+        }
+        if let Some(saved) = previous.iter().find(|saved| saved.key == item.key) {
+            item.value = saved.value.clone();
+        }
+    }
+}
+
+fn same_acp_server_identity(left: &AcpServerConfig, right: &AcpServerConfig) -> bool {
+    left.profile == right.profile
+        && normalized_endpoint(left.endpoint.as_deref())
+            == normalized_endpoint(right.endpoint.as_deref())
+        && normalized_endpoint(left.command.as_deref())
+            == normalized_endpoint(right.command.as_deref())
+        && left.args == right.args
+}
+
+fn normalized_url(value: &str) -> &str {
+    value.trim().trim_end_matches('/')
+}
+
+fn normalized_endpoint(value: Option<&str>) -> Option<&str> {
+    value.map(normalized_url)
 }
 
 pub fn validate_acp_servers(servers: &[AcpServerConfig]) -> Result<(), String> {
@@ -537,9 +998,12 @@ fn env_bool(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AiApprovalSettings, BridgeSettings, BridgeSettingsStore, ModelProviderConfig,
-        default_home_dir, validate_acp_servers, validate_bridge_settings, validate_model_providers,
+        AiApprovalSettings, BridgeSettings, BridgeSettingsStore, ModelProviderConfig, SecretCipher,
+        default_home_dir, load_settings_with_migration_state, merge_redacted_acp_server_secrets,
+        merge_redacted_ai_approval_key, merge_redacted_model_provider_keys, secret_key_path,
+        validate_acp_servers, validate_bridge_settings, validate_model_providers,
     };
+    use crate::models::{AcpProfile, AcpServerConfig, HeaderKeyValue};
     use std::{
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
@@ -576,6 +1040,7 @@ mod tests {
                 agent_runtime_policy: Default::default(),
                 agent_runtime_policy_overrides: Default::default(),
             }),
+            load_error: None,
         };
 
         let updated = store
@@ -588,6 +1053,215 @@ mod tests {
         let body = tokio::fs::read_to_string(&store.path).await.unwrap();
         assert!(body.contains("\"enabled\": true"));
         let _ = tokio::fs::remove_file(&store.path).await;
+    }
+
+    fn settings_with_secrets() -> BridgeSettings {
+        let mut settings = BridgeSettings::default();
+        settings.ai_approval.api_key = "approval-secret".to_string();
+        settings.model_providers.push(ModelProviderConfig {
+            id: "primary".to_string(),
+            name: "Primary".to_string(),
+            base_url: "https://models.example/v1".to_string(),
+            api_key: "provider-secret".to_string(),
+            model: Some("model".to_string()),
+            format: crate::models::ApiFormat::OpenAiCompatible,
+            enabled: true,
+            priority: 0,
+        });
+        settings.acp_servers.push(AcpServerConfig {
+            id: "acp".to_string(),
+            name: "ACP".to_string(),
+            profile: AcpProfile::GenericHttp,
+            endpoint: Some("https://acp.example.test".to_string()),
+            command: None,
+            args: Vec::new(),
+            auth_token: "acp-secret".to_string(),
+            default_model: None,
+            enabled: true,
+            priority: 0,
+            headers: vec![HeaderKeyValue {
+                key: "Authorization".to_string(),
+                value: "header-secret".to_string(),
+            }],
+            env: Vec::new(),
+        });
+        settings.acp_servers.push(AcpServerConfig {
+            id: "acp-stdio".to_string(),
+            name: "ACP stdio".to_string(),
+            profile: AcpProfile::Stdio,
+            endpoint: None,
+            command: Some("acp-agent".to_string()),
+            args: Vec::new(),
+            auth_token: String::new(),
+            default_model: None,
+            enabled: true,
+            priority: 0,
+            headers: Vec::new(),
+            env: vec![HeaderKeyValue {
+                key: "ACP_TOKEN".to_string(),
+                value: "env-secret".to_string(),
+            }],
+        });
+        settings
+    }
+
+    fn assert_no_plaintext_secrets(body: &str) {
+        for secret in [
+            "approval-secret",
+            "provider-secret",
+            "acp-secret",
+            "header-secret",
+            "env-secret",
+        ] {
+            assert!(!body.contains(secret), "settings leaked {secret}: {body}");
+        }
+    }
+
+    async fn remove_settings(path: &PathBuf) {
+        tokio::fs::remove_file(path).await.ok();
+        tokio::fs::remove_file(secret_key_path(path)).await.ok();
+    }
+
+    #[tokio::test]
+    async fn settings_secrets_are_encrypted_at_rest_and_round_trip() {
+        let path = test_path("settings-secret-roundtrip");
+        super::write_settings(&path, &settings_with_secrets())
+            .await
+            .unwrap();
+
+        let body = tokio::fs::read_to_string(&path).await.unwrap();
+        assert_no_plaintext_secrets(&body);
+        assert!(body.contains(super::SECRET_PREFIX));
+        assert!(secret_key_path(&path).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(secret_key_path(&path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = super::load_settings_from_path(&path)
+            .await
+            .unwrap()
+            .expect("encrypted settings should load");
+        assert_eq!(loaded.ai_approval.api_key, "approval-secret");
+        assert_eq!(loaded.model_providers[0].api_key, "provider-secret");
+        assert_eq!(loaded.acp_servers[0].auth_token, "acp-secret");
+        assert_eq!(loaded.acp_servers[0].headers[0].value, "header-secret");
+        assert_eq!(loaded.acp_servers[1].env[0].value, "env-secret");
+
+        remove_settings(&path).await;
+    }
+
+    #[tokio::test]
+    async fn plaintext_settings_are_encrypted_when_the_store_loads_them() {
+        let path = test_path("settings-plaintext-migration");
+        let plaintext = serde_json::to_string_pretty(&settings_with_secrets()).unwrap();
+        tokio::fs::write(&path, plaintext).await.unwrap();
+
+        let store = BridgeSettingsStore::load_from_path_strict(path.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get().await.model_providers[0].api_key,
+            "provider-secret"
+        );
+
+        let body = tokio::fs::read_to_string(&path).await.unwrap();
+        assert_no_plaintext_secrets(&body);
+        assert!(body.contains(super::SECRET_PREFIX));
+        assert!(secret_key_path(&path).exists());
+
+        remove_settings(&path).await;
+    }
+
+    #[tokio::test]
+    async fn encrypted_settings_fail_to_load_when_the_master_key_is_missing() {
+        let path = test_path("settings-missing-master-key");
+        super::write_settings(&path, &settings_with_secrets())
+            .await
+            .unwrap();
+        tokio::fs::remove_file(secret_key_path(&path))
+            .await
+            .unwrap();
+
+        let error = load_settings_with_migration_state(&path)
+            .await
+            .err()
+            .expect("missing key should fail");
+        assert!(
+            error.to_string().contains("master key is missing"),
+            "{error}"
+        );
+
+        remove_settings(&path).await;
+    }
+
+    #[tokio::test]
+    async fn unreadable_settings_are_never_overwritten_by_default() {
+        let path = test_path("settings-unreadable-no-overwrite");
+        super::write_settings(&path, &settings_with_secrets())
+            .await
+            .unwrap();
+        let before = tokio::fs::read_to_string(&path).await.unwrap();
+        tokio::fs::remove_file(secret_key_path(&path))
+            .await
+            .unwrap();
+
+        let store = BridgeSettingsStore::load_from_path(path.clone()).await;
+        let error = store
+            .update(|settings| settings.ai_approval.enabled = true)
+            .await
+            .err()
+            .expect("unreadable settings must not be overwritten");
+        assert!(error.to_string().contains("failed to load"), "{error}");
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), before);
+
+        remove_settings(&path).await;
+    }
+
+    #[test]
+    fn encrypted_secrets_are_bound_to_their_field_path() {
+        let cipher = SecretCipher::new(&[9u8; 32]).unwrap();
+        let encrypted = cipher
+            .encrypt("model_providers.primary.api_key", "secret")
+            .unwrap();
+        assert!(encrypted.starts_with(super::SECRET_PREFIX));
+        assert_eq!(
+            cipher
+                .decrypt("model_providers.primary.api_key", &encrypted)
+                .unwrap(),
+            "secret"
+        );
+        assert!(
+            cipher
+                .decrypt("model_providers.other.api_key", &encrypted)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn runtime_plugin_tokens_are_encrypted_too() {
+        let cipher = SecretCipher::new(&[3u8; 32]).unwrap();
+        let mut data = serde_json::json!({
+            "agent_runtime_plugins": {
+                "plugin:example": {"acp": {"auth_token": "plugin-secret"}}
+            }
+        });
+        super::apply_secret_fields(&mut data, &mut |value, aad| {
+            *value = cipher.encrypt(aad, value)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let encrypted =
+            data["agent_runtime_plugins"]["plugin:example"]["acp"]["auth_token"].as_str();
+        assert!(encrypted.unwrap().starts_with(super::SECRET_PREFIX));
+        assert!(!data.to_string().contains("plugin-secret"));
     }
 
     fn test_path(prefix: &str) -> PathBuf {
@@ -687,6 +1361,108 @@ mod tests {
             },
         ];
         assert!(validate_model_providers(&providers).is_ok());
+    }
+
+    #[test]
+    fn redacted_secrets_are_restored_only_for_the_same_destination() {
+        let previous_provider = ModelProviderConfig {
+            id: "provider".into(),
+            name: "Provider".into(),
+            base_url: "https://models.example/v1/".into(),
+            api_key: "provider-secret".into(),
+            model: Some("model".into()),
+            format: crate::models::ApiFormat::OpenAiCompatible,
+            enabled: true,
+            priority: 0,
+        };
+        let mut unchanged_provider = previous_provider.clone();
+        unchanged_provider.api_key.clear();
+        merge_redacted_model_provider_keys(
+            std::slice::from_mut(&mut unchanged_provider),
+            std::slice::from_ref(&previous_provider),
+        );
+        assert_eq!(unchanged_provider.api_key, "provider-secret");
+
+        let mut moved_provider = unchanged_provider.clone();
+        moved_provider.base_url = "https://other.example/v1".into();
+        moved_provider.api_key.clear();
+        merge_redacted_model_provider_keys(
+            std::slice::from_mut(&mut moved_provider),
+            std::slice::from_ref(&previous_provider),
+        );
+        assert!(moved_provider.api_key.is_empty());
+
+        let previous_ai = AiApprovalSettings {
+            api_key: "approval-secret".into(),
+            ..AiApprovalSettings::default()
+        };
+        let mut unchanged_ai = previous_ai.clone();
+        unchanged_ai.api_key.clear();
+        merge_redacted_ai_approval_key(&mut unchanged_ai, &previous_ai, &[]);
+        assert_eq!(unchanged_ai.api_key, "approval-secret");
+
+        let mut switched_ai = previous_ai.clone();
+        switched_ai.base_url = "https://other-approval.example/v1".into();
+        switched_ai.api_key.clear();
+        let other_provider = ModelProviderConfig {
+            base_url: switched_ai.base_url.clone(),
+            api_key: "other-provider-secret".into(),
+            ..previous_provider.clone()
+        };
+        merge_redacted_ai_approval_key(
+            &mut switched_ai,
+            &previous_ai,
+            std::slice::from_ref(&other_provider),
+        );
+        assert_eq!(switched_ai.api_key, "other-provider-secret");
+    }
+
+    #[test]
+    fn redacted_acp_values_are_restored_only_for_the_same_runtime() {
+        let previous = AcpServerConfig {
+            id: "acp".into(),
+            name: "ACP".into(),
+            profile: AcpProfile::Stdio,
+            endpoint: None,
+            command: Some("/usr/bin/acp".into()),
+            args: vec!["serve".into()],
+            auth_token: "acp-secret".into(),
+            default_model: None,
+            enabled: true,
+            priority: 0,
+            headers: vec![HeaderKeyValue {
+                key: "Authorization".into(),
+                value: "Bearer header-secret".into(),
+            }],
+            env: vec![HeaderKeyValue {
+                key: "ACP_TOKEN".into(),
+                value: "env-secret".into(),
+            }],
+        };
+        let mut unchanged = previous.clone();
+        unchanged.auth_token.clear();
+        unchanged.headers[0].value.clear();
+        unchanged.env[0].value.clear();
+        merge_redacted_acp_server_secrets(
+            std::slice::from_mut(&mut unchanged),
+            std::slice::from_ref(&previous),
+        );
+        assert_eq!(unchanged.auth_token, "acp-secret");
+        assert_eq!(unchanged.headers[0].value, "Bearer header-secret");
+        assert_eq!(unchanged.env[0].value, "env-secret");
+
+        let mut changed = unchanged.clone();
+        changed.command = Some("/usr/bin/other-acp".into());
+        changed.auth_token.clear();
+        changed.headers[0].value.clear();
+        changed.env[0].value.clear();
+        merge_redacted_acp_server_secrets(
+            std::slice::from_mut(&mut changed),
+            std::slice::from_ref(&previous),
+        );
+        assert!(changed.auth_token.is_empty());
+        assert!(changed.headers[0].value.is_empty());
+        assert!(changed.env[0].value.is_empty());
     }
 
     #[test]

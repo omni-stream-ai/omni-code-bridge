@@ -57,6 +57,7 @@ pub(crate) async fn enforce_client_protocol(
 }
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::{
@@ -66,7 +67,7 @@ use crate::{
     models::{
         AcpAgentDiagnosticResponse, AcpHandshakeProbe, AgentCommandForwarding, AgentCommandSummary,
         AgentCommandsQuery, AgentCommandsSummary, AgentInstallInput, AgentKind, AgentReadiness,
-        AgentSummary, ApiError, ApiResponse, AppUpdateManifest, ApprovalDecisionInput,
+        AgentSummary, ApiError, ApiFormat, ApiResponse, AppUpdateManifest, ApprovalDecisionInput,
         CancelSessionReplyResult, ClientAuthRequestInput, CreateProjectInput, CreateSessionInput,
         FileCompletionItem, FileCompletionQuery, MarkSessionReadInput, MessageListPage,
         MessageListQuery, PiExtensionCommand, PiExtensionUiResponseInput, ProfileSummary,
@@ -106,6 +107,7 @@ pub fn router() -> Router<Arc<AppState>> {
             get(get_client_auth_request).delete(withdraw_client_auth_request),
         )
         .route("/settings", get(get_settings).put(update_settings))
+        .route("/settings/provider-models", post(list_provider_models))
         .route(
             "/settings/ai-approval-prompt",
             get(get_ai_approval_prompt).put(update_ai_approval_prompt),
@@ -853,10 +855,14 @@ async fn get_settings(headers: HeaderMap, State(state): State<Arc<AppState>>) ->
     if let Err(error) = authorize_request(&headers, &state).await {
         return error.into_response();
     }
-    Json(ApiResponse {
+    let mut response = Json(ApiResponse {
         data: public_bridge_settings(state.bridge_settings().await),
     })
-    .into_response()
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn public_bridge_settings(settings: crate::bridge_settings::BridgeSettings) -> serde_json::Value {
@@ -881,7 +887,168 @@ fn public_bridge_settings(settings: crate::bridge_settings::BridgeSettings) -> s
         fields.remove("agent_runtime_plugins");
     }
     data["acp_agent_providers"] = serde_json::json!(acp_agent_providers);
+    redact_bridge_settings(&mut data);
     data
+}
+
+fn redact_bridge_settings(data: &mut Value) {
+    if let Some(ai_approval) = data.get_mut("ai_approval").and_then(Value::as_object_mut) {
+        redact_api_key(ai_approval);
+    }
+    if let Some(providers) = data
+        .get_mut("model_providers")
+        .and_then(Value::as_array_mut)
+    {
+        for provider in providers {
+            if let Some(provider) = provider.as_object_mut() {
+                redact_api_key(provider);
+            }
+        }
+    }
+    if let Some(servers) = data.get_mut("acp_servers").and_then(Value::as_array_mut) {
+        for server in servers {
+            let Some(server) = server.as_object_mut() else {
+                continue;
+            };
+            let configured = server
+                .get("auth_token")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty());
+            server.insert("auth_token".to_string(), Value::String(String::new()));
+            server.insert("auth_token_configured".to_string(), Value::Bool(configured));
+            for field in ["headers", "env"] {
+                if let Some(items) = server.get_mut(field).and_then(Value::as_array_mut) {
+                    for item in items {
+                        if let Some(item) = item.as_object_mut() {
+                            item.insert("value".to_string(), Value::String(String::new()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn redact_api_key(fields: &mut serde_json::Map<String, Value>) {
+    let configured = fields
+        .get("api_key")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    fields.insert("api_key".to_string(), Value::String(String::new()));
+    fields.insert("api_key_configured".to_string(), Value::Bool(configured));
+}
+
+#[derive(Deserialize)]
+struct ProviderModelsInput {
+    id: String,
+}
+
+async fn list_provider_models(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<ProviderModelsInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_request(&headers, &state).await?;
+    let settings = state.bridge_settings().await;
+    let provider = settings
+        .model_providers
+        .iter()
+        .find(|provider| provider.id == input.id)
+        .ok_or_else(|| ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("unknown model provider: {}", input.id),
+        })?;
+    let models =
+        fetch_provider_models(&provider.base_url, provider.format, &provider.api_key).await?;
+    Ok(Json(ApiResponse { data: models }))
+}
+
+async fn fetch_provider_models(
+    base_url: &str,
+    format: ApiFormat,
+    api_key: &str,
+) -> Result<Vec<String>, ApiError> {
+    let base = url::Url::parse(base_url.trim()).map_err(|_| ApiError {
+        status: StatusCode::BAD_REQUEST,
+        message: "provider base_url must be a valid HTTP URL with a host".to_string(),
+    })?;
+    if !matches!(base.scheme(), "http" | "https")
+        || base.host_str().is_none()
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: "provider base_url must be a valid HTTP URL with a host".to_string(),
+        });
+    }
+
+    let anthropic = format == ApiFormat::AnthropicMessages;
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let models_url = if anthropic
+        && base.host_str() == Some("api.anthropic.com")
+        && base.path().trim_matches('/').is_empty()
+    {
+        format!("{trimmed}/v1/models")
+    } else {
+        format!("{trimmed}/models")
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("could not create provider request: {error}"),
+        })?;
+    let mut request = client
+        .get(models_url)
+        .header(reqwest::header::ACCEPT, "application/json");
+    if anthropic {
+        request = request.header("anthropic-version", "2023-06-01");
+        if !api_key.trim().is_empty() {
+            request = request.header("x-api-key", api_key.trim());
+        }
+    } else if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key.trim());
+    }
+
+    let response = request.send().await.map_err(|error| ApiError {
+        status: StatusCode::BAD_GATEWAY,
+        message: format!("provider model discovery failed: {error}"),
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ApiError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("provider model discovery failed: HTTP {status}"),
+        });
+    }
+    let payload = response.json::<Value>().await.map_err(|error| ApiError {
+        status: StatusCode::BAD_GATEWAY,
+        message: format!("provider returned an invalid model list: {error}"),
+    })?;
+    let items = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| payload.as_array())
+        .ok_or_else(|| ApiError {
+            status: StatusCode::BAD_GATEWAY,
+            message: "provider returned no model list".to_string(),
+        })?;
+    let mut models = items
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    models.sort();
+    models.dedup();
+    Ok(models)
 }
 
 async fn update_settings(
@@ -3906,18 +4073,20 @@ mod tests {
         get_acp_agent_diagnostic, get_file_by_path, get_file_info, global_session_event,
         hydrate_domain_sse_event_or_reset, list_completion_items, list_domain_sessions,
         mark_domain_session_read, normalize_completion_prefix, paginate_messages,
-        preferred_language, resolve_approval, resolve_path_within_root, resolve_pi_extension_ui,
-        sanitize_upload_file_name, sanitize_upload_lookup_id, session_events, uploads_dir,
+        preferred_language, public_bridge_settings, resolve_approval, resolve_path_within_root,
+        resolve_pi_extension_ui, sanitize_upload_file_name, sanitize_upload_lookup_id,
+        session_events, uploads_dir,
     };
     use crate::{
         app_state::AppState,
-        bridge_settings::{AiApprovalSettings, BridgeSettingsInput},
+        bridge_settings::{AiApprovalSettings, BridgeSettings, BridgeSettingsInput},
         models::{
-            AcpProfile, AcpServerConfig, AgentKind, AgentReadiness, ApprovalChoice,
+            AcpProfile, AcpServerConfig, AgentKind, AgentReadiness, ApiFormat, ApprovalChoice,
             ApprovalDecisionInput, ApprovalKind, ApprovalRequest, ChatMessage,
             ClientAuthRequestInput, CreateProjectInput, CreateSessionInput, FileCompletionQuery,
-            HeaderKeyValue, InputMode, MessageListQuery, MessageRole, PiExtensionUiRequest,
-            PiExtensionUiResponseInput, SessionEvent, TriggerClientMessageInput,
+            HeaderKeyValue, InputMode, MessageListQuery, MessageRole, ModelProviderConfig,
+            PiExtensionUiRequest, PiExtensionUiResponseInput, SessionEvent,
+            TriggerClientMessageInput,
         },
         session_domain::{Attachment, CreateTurnCommand},
     };
@@ -3982,6 +4151,133 @@ mod tests {
             format!("Bearer {token}").parse().unwrap(),
         );
         (headers, record.request_id)
+    }
+
+    #[test]
+    fn public_settings_redact_saved_secrets() {
+        let mut settings = BridgeSettings::default();
+        settings.ai_approval.base_url = "https://approval.example/v1".to_string();
+        settings.ai_approval.api_key = "approval-secret".to_string();
+        settings.model_providers.push(ModelProviderConfig {
+            id: "provider".to_string(),
+            name: "Provider".to_string(),
+            base_url: "https://models.example/v1".to_string(),
+            api_key: "provider-secret".to_string(),
+            model: Some("model".to_string()),
+            format: ApiFormat::OpenAiCompatible,
+            enabled: true,
+            priority: 0,
+        });
+        settings.acp_servers.push(AcpServerConfig {
+            id: "acp".to_string(),
+            name: "ACP".to_string(),
+            profile: AcpProfile::GenericHttp,
+            endpoint: Some("https://acp.example.test".to_string()),
+            command: None,
+            args: Vec::new(),
+            auth_token: "acp-secret".to_string(),
+            default_model: Some("acp-model".to_string()),
+            enabled: true,
+            priority: 0,
+            headers: vec![HeaderKeyValue {
+                key: "Authorization".to_string(),
+                value: "Bearer header-secret".to_string(),
+            }],
+            env: vec![HeaderKeyValue {
+                key: "ACP_TOKEN".to_string(),
+                value: "env-secret".to_string(),
+            }],
+        });
+
+        let public = public_bridge_settings(settings);
+        let rendered = public.to_string();
+        for secret in [
+            "approval-secret",
+            "provider-secret",
+            "acp-secret",
+            "header-secret",
+            "env-secret",
+        ] {
+            assert!(!rendered.contains(secret), "response leaked {secret}");
+        }
+        assert_eq!(public["ai_approval"]["api_key"], "");
+        assert_eq!(public["ai_approval"]["api_key_configured"], true);
+        assert_eq!(public["model_providers"][0]["api_key"], "");
+        assert_eq!(public["model_providers"][0]["api_key_configured"], true);
+        assert_eq!(public["model_providers"][0]["name"], "Provider");
+        assert_eq!(public["acp_servers"][0]["auth_token"], "");
+        assert_eq!(public["acp_servers"][0]["auth_token_configured"], true);
+        assert_eq!(public["acp_servers"][0]["headers"][0]["value"], "");
+        assert_eq!(public["acp_servers"][0]["env"][0]["value"], "");
+    }
+
+    #[tokio::test]
+    async fn provider_model_discovery_uses_the_stored_key_server_side() {
+        use std::sync::Mutex;
+
+        let seen_authorization = Arc::new(Mutex::new(String::new()));
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get({
+                let seen_authorization = Arc::clone(&seen_authorization);
+                move |headers: HeaderMap| {
+                    let seen_authorization = Arc::clone(&seen_authorization);
+                    async move {
+                        *seen_authorization.lock().unwrap() = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        Json(serde_json::json!({
+                            "data": [{"id": "z-model"}, {"id": "a-model"}, {"id": "a-model"}]
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let state = test_state("provider-model-discovery").await;
+        state
+            .update_bridge_settings(BridgeSettingsInput {
+                ai_approval: None,
+                model_providers: Some(vec![ModelProviderConfig {
+                    id: "provider".to_string(),
+                    name: "Provider".to_string(),
+                    base_url: format!("{origin}/v1"),
+                    api_key: "stored-secret".to_string(),
+                    model: Some("a-model".to_string()),
+                    format: ApiFormat::OpenAiCompatible,
+                    enabled: true,
+                    priority: 0,
+                }]),
+                acp_servers: None,
+                agent_runtime_policy: None,
+                agent_runtime_policy_overrides: None,
+            })
+            .await
+            .expect("settings update should succeed");
+
+        let headers = authorized_headers(&state).await;
+        let response = super::list_provider_models(
+            headers,
+            State(Arc::clone(&state)),
+            Json(super::ProviderModelsInput {
+                id: "provider".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*seen_authorization.lock().unwrap(), "Bearer stored-secret");
+        let body = response_json(response).await;
+        assert_eq!(body["data"], serde_json::json!(["a-model", "z-model"]));
+        assert!(!body.to_string().contains("stored-secret"));
+        server.abort();
     }
 
     #[tokio::test]

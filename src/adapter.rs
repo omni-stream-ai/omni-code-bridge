@@ -8993,6 +8993,17 @@ async fn run_adapter_turn(
                 .and_then(|config| config.model.clone())
         })
         .or_else(|| runtime.default_model.clone());
+    let provider_param = provider_config.as_ref().map(|config| {
+        serde_json::json!({
+            "name": config
+                .provider_id
+                .clone()
+                .unwrap_or_else(|| "omni-bridge".to_string()),
+            "base_url": config.base_url,
+            "api_key": config.api_key,
+            "model": config.model,
+        })
+    });
     let existing_native = state.provider_session_ref(&session.id).await;
     let native_id = if let Some(native_id) = existing_native {
         let loaded = connection
@@ -9004,6 +9015,7 @@ async fn run_adapter_turn(
                     "cwd": project_root,
                     "instructions": system_prompt,
                     "model": selected_model,
+                    "provider": provider_param,
                     "reasoning_effort": reasoning_effort.map(|effort| effort.as_str()),
                     "approval_policy": session.approval_mode,
                 }),
@@ -9034,6 +9046,7 @@ async fn run_adapter_turn(
                     "cwd": project_root,
                     "instructions": system_prompt,
                     "model": selected_model,
+                    "provider": provider_param,
                     "reasoning_effort": reasoning_effort.map(|effort| effort.as_str()),
                     "approval_policy": session.approval_mode,
                 }),

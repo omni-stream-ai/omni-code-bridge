@@ -902,6 +902,7 @@ dependencies = [
  "cipher",
  "cpufeatures 0.3.0",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -914,6 +915,7 @@ dependencies = [
  "chacha20",
  "cipher",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -4312,6 +4314,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "chacha20poly1305",
  "chrono",
  "clap",
  "dotenvy",
@@ -4339,6 +4342,7 @@ dependencies = [
  "tower-http",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

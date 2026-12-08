@@ -1403,10 +1403,11 @@ impl AppState {
         let settings = self
             .settings
             .try_update(|settings| {
-                if let Some(ai_approval) = input.ai_approval {
-                    settings.ai_approval = ai_approval;
-                }
-                if let Some(model_providers) = input.model_providers {
+                if let Some(mut model_providers) = input.model_providers {
+                    crate::bridge_settings::merge_redacted_model_provider_keys(
+                        &mut model_providers,
+                        &settings.model_providers,
+                    );
                     crate::bridge_settings::validate_model_provider_update(
                         &model_providers,
                         &settings.model_providers,
@@ -1414,7 +1415,19 @@ impl AppState {
                     .map_err(anyhow::Error::msg)?;
                     settings.model_providers = model_providers;
                 }
-                if let Some(acp_servers) = input.acp_servers {
+                if let Some(mut ai_approval) = input.ai_approval {
+                    crate::bridge_settings::merge_redacted_ai_approval_key(
+                        &mut ai_approval,
+                        &settings.ai_approval,
+                        &settings.model_providers,
+                    );
+                    settings.ai_approval = ai_approval;
+                }
+                if let Some(mut acp_servers) = input.acp_servers {
+                    crate::bridge_settings::merge_redacted_acp_server_secrets(
+                        &mut acp_servers,
+                        &settings.acp_servers,
+                    );
                     settings.acp_servers = acp_servers;
                 }
                 if let Some(agent_runtime_policy) = input.agent_runtime_policy {

@@ -79,10 +79,7 @@ pub fn codex_profile_for_session_file(path: &Path) -> Option<(String, String)> {
 }
 
 pub fn codex_profile_summaries() -> Vec<ProfileSummary> {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".codex")))
-        .unwrap_or_else(|| PathBuf::from(".codex"));
+    let home = codex_home();
     let mut ids = vec!["default".to_string()];
     if let Ok(entries) = fs::read_dir(&home) {
         for entry in entries.flatten() {
@@ -104,11 +101,57 @@ pub fn codex_profile_summaries() -> Vec<ProfileSummary> {
         },
     );
     ids.into_iter()
-        .map(|id| ProfileSummary {
-            name: id.clone(),
-            id,
+        .map(|id| {
+            let config = read_codex_profile_config(&id).ok();
+            ProfileSummary {
+                base_url: config.as_ref().and_then(codex_profile_base_url),
+                model: config
+                    .as_ref()
+                    .and_then(|config| config.get("model"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string),
+                name: id.clone(),
+                id,
+            }
         })
         .collect()
+}
+
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".codex")))
+        .unwrap_or_else(|| PathBuf::from(".codex"))
+}
+
+fn codex_profile_path(id: &str) -> PathBuf {
+    codex_home().join(if id == "default" {
+        "config.toml".to_string()
+    } else {
+        format!("{id}.config.toml")
+    })
+}
+
+/// Resolve the `base_url` of the profile's configured `model_provider`.
+fn codex_profile_base_url(config: &toml::Table) -> Option<String> {
+    let provider = config.get("model_provider")?.as_str()?;
+    config
+        .get("model_providers")?
+        .get(provider)?
+        .get("base_url")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn read_codex_profile_config(id: &str) -> Result<toml::Table, String> {
+    let path = codex_profile_path(id);
+    if id == "default" && !path.exists() {
+        return Ok(toml::Table::new());
+    }
+    fs::read_to_string(path)
+        .map_err(|error| error.to_string())?
+        .parse::<toml::Table>()
+        .map_err(|error| error.to_string())
 }
 
 pub fn codex_profile_for_session(session_id: &str) -> Option<(String, String)> {
@@ -2205,6 +2248,27 @@ fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn codex_profile_base_url_resolves_the_model_provider() {
+        let config: toml::Table = r#"
+model = "deepseek-v4.1-flash-1017"
+model_provider = "qwen"
+
+[model_providers.qwen]
+base_url = "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
+"#
+        .parse()
+        .unwrap();
+        assert_eq!(
+            codex_profile_base_url(&config).as_deref(),
+            Some("https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1")
+        );
+        assert_eq!(
+            config.get("model").and_then(toml::Value::as_str),
+            Some("deepseek-v4.1-flash-1017")
+        );
+    }
+
     fn catalog_fixture() -> (PathBuf, PathBuf) {
         let root =
             std::env::temp_dir().join(format!("omni-catalog-titles-{}", uuid::Uuid::new_v4()));
@@ -3170,20 +3234,5 @@ pub fn codex_profile_config(id: &str) -> Result<toml::Table, String> {
     {
         return Err(format!("unknown Codex profile: {id}"));
     }
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
-        .unwrap_or_else(|| PathBuf::from(".codex"));
-    let path = home.join(if id == "default" {
-        "config.toml".to_string()
-    } else {
-        format!("{id}.config.toml")
-    });
-    if id == "default" && !path.exists() {
-        return Ok(toml::Table::new());
-    }
-    fs::read_to_string(path)
-        .map_err(|error| error.to_string())?
-        .parse::<toml::Table>()
-        .map_err(|error| error.to_string())
+    read_codex_profile_config(id)
 }

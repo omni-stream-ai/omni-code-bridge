@@ -241,6 +241,14 @@ pub struct SessionSummary {
 pub struct ProfileSummary {
     pub id: String,
     pub name: String,
+    /// Base URL of the profile's `model_provider`, when configured. Lets the
+    /// client merge profiles that point at the same service as a model
+    /// provider configured in Omni Code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Model configured by the profile, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Acceptance automation uses ordinary Agent sessions for durable prompts and
