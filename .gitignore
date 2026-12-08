@@ -9,3 +9,5 @@
 .swp
 .swo
 __pycache__/
+/.handoff-*.md
+/.claude/settings.local.json
